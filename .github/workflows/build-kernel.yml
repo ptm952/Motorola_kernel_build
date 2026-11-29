@@ -1,71 +1,83 @@
 name: Build Kernel
 
-
 on:
   workflow_dispatch:
 
+env:
+  KSU_TAG: latest          # 想钉死就改成 v3.2.2-10-legacy
 
 jobs:
   build-kernel:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04   # 关键：不要用 ubuntu-latest(24.04)，没有 python2/libncurses5
     steps:
       - uses: actions/checkout@v4
+
       - name: Setup environment
         run: |
-          echo "ANYKERNEL_SOURCE=$(cat config.env | grep -w "ANYKERNEL_SOURCE" | head -n 1 | cut -d "=" -f 2)" >> $GITHUB_ENV
-          echo "ANYKERNEL_SOURCE_BRANCH=$(cat config.env | grep -w "ANYKERNEL_SOURCE_BRANCH" | head -n 1 | cut -d "=" -f 2)" >> $GITHUB_ENV
-          echo "KERNEL_SOURCE=$(cat config.env | grep -w "KERNEL_SOURCE" | head -n 1 | cut -d "=" -f 2)" >> $GITHUB_ENV
-          echo "KERNEL_SOURCE_BRANCH=$(cat config.env | grep -w "KERNEL_SOURCE_BRANCH" | head -n 1 | cut -d "=" -f 2)" >> $GITHUB_ENV
-          echo "KERNEL_CONFIG=$(cat config.env | grep -w "KERNEL_CONFIG" | head -n 1 | cut -d "=" -f 2)" >> $GITHUB_ENV
-          echo "BUILD_ARGS=$(cat config.env | grep -w "BUILD_ARGS" | head -n 1 | cut -d ":" -f 2)" >> $GITHUB_ENV
-          sudo apt install python2 libncurses5
-          sudo apt-get install libselinux-dev
+          echo "ANYKERNEL_SOURCE=$(grep -w 'ANYKERNEL_SOURCE' config.env | head -n1 | cut -d '=' -f2-)" >> $GITHUB_ENV
+          echo "ANYKERNEL_SOURCE_BRANCH=$(grep -w 'ANYKERNEL_SOURCE_BRANCH' config.env | head -n1 | cut -d '=' -f2-)" >> $GITHUB_ENV
+          echo "KERNEL_SOURCE=$(grep -w 'KERNEL_SOURCE' config.env | head -n1 | cut -d '=' -f2-)" >> $GITHUB_ENV
+          echo "KERNEL_SOURCE_BRANCH=$(grep -w 'KERNEL_SOURCE_BRANCH' config.env | head -n1 | cut -d '=' -f2-)" >> $GITHUB_ENV
+          echo "KERNEL_CONFIG=$(grep -w 'KERNEL_CONFIG' config.env | head -n1 | cut -d '=' -f2-)" >> $GITHUB_ENV
+          # 注意 BUILD_ARGS 在 config.env 里是冒号写法：BUILD_ARGS:CC=clang，别改成等号
+          echo "BUILD_ARGS=$(grep -w 'BUILD_ARGS' config.env | head -n1 | cut -d ':' -f2-)" >> $GITHUB_ENV
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+                                  python3 libncurses-dev libselinux1-dev
+
       - name: Pull toolchain
         run: |
           git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 aarch64-linux-android-4.9
           git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 arm-linux-androideabi-4.9
-          git clone https://github.com/xiangfeidexiaohuo/Snapdragon-LLVM.git clang
-          
+          git clone --depth=1 https://github.com/xiangfeidexiaohuo/Snapdragon-LLVM.git clang
+
       - name: Pull kernel source
-        run: |
-          git clone --depth=1 ${{ env.KERNEL_SOURCE }} -b ${{ env.KERNEL_SOURCE_BRANCH }} kernel-source
-          
+        run: git clone --depth=1 ${{ env.KERNEL_SOURCE }} -b ${{ env.KERNEL_SOURCE_BRANCH }} kernel-source
+
       - name: KernelSU
         run: |
           cd kernel-source
-          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s v3.3.1
-          cd ..
+          if [ "${KSU_TAG}" = "latest" ]; then
+            curl -LSs "https://raw.githubusercontent.com/rsuntk/KernelSU/master/kernel/setup.sh" | bash
+          else
+            curl -LSs "https://raw.githubusercontent.com/rsuntk/KernelSU/master/kernel/setup.sh" | bash -s "${KSU_TAG}"
+          fi
+          git -C KernelSU log -1 --oneline
+
+          # 4.19 必补 path_umount，否则“卸载模块”失效
+          patch -p1 -b < path_umount.patch || echo "!! path_umount 没打上"
+
+          # 强制写死，不依赖 Kconfig 默认值
+          for c in CONFIG_KSU=y CONFIG_KPROBES=y CONFIG_KPROBE_EVENTS=y CONFIG_OVERLAY_FS=y; do
+            sed -i "/^${c%%=*}=/d" arch/arm64/configs/nio_defconfig
+            echo "$c" >> arch/arm64/configs/nio_defconfig
+          done
 
       - name: Build kernel
         run: |
           export KBUILD_BUILD_USER="hiahia"
           export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
-          args="                  ARCH=arm64 \
-                                  O=../out \
-                                  ${{ env.BUILD_ARGS }} \
-                                  CLANG_TRIPLE=aarch64-linux-gnu- \
-                                  CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
-                                  CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- "
+          args="ARCH=arm64 O=../out ${{ env.BUILD_ARGS }} \
+                CLANG_TRIPLE=aarch64-linux-gnu- \
+                CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
+                CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-"
           cd kernel-source
           clang -v
           make ${args} ${{ env.KERNEL_CONFIG }}
+          # 快速失败：KSU 没进 .config 就别往下编了
+          grep -q '^CONFIG_KSU=y' ../out/.config || { echo "CONFIG_KSU 没生效"; exit 1; }
           make -j$(nproc --all) ${args}
 
       - name: Package kernel
         run: |
-          git clone --depth=1 ${{ env.ANYKERNEL_SOURCE }} -b ${{ env.ANYKERNEL_SOURCE_BRANCH }} AnyKernel3 && rm -rf AnyKernel3/.git AnyKernel3/.github AnyKernel3/LICENSE AnyKernel3/README.md
-          if [[ -f out/arch/arm64/boot/Image.gz-dtb ]]; then
-            cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/Image.gz-dtb
-          elif [[ -f out/arch/arm64/boot/Image-dtb ]]; then
-            cp out/arch/arm64/boot/Image-dtb AnyKernel3/Image-dtb
-          elif [[ -f out/arch/arm64/boot/Image.gz ]]; then
-            cp out/arch/arm64/boot/Image.gz AnyKernel3/Image.gz
-          elif [[ -f out/arch/arm64/boot/Image ]]; then
-            cp out/arch/arm64/boot/Image AnyKernel3/Image
-          fi
-          if [ -f out/arch/arm64/boot/dtbo.img ]; then
-            cp out/arch/arm64/boot/dtbo.img AnyKernel3/dtbo.img
-          fi
+          git clone --depth=1 ${{ env.ANYKERNEL_SOURCE }} -b ${{ env.ANYKERNEL_SOURCE_BRANCH }} AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/.github AnyKernel3/LICENSE AnyKernel3/README.md
+          # osm0sis 上游模板默认带机型校验，改成不校验（自己知道刷哪台）
+          sed -i 's/^do.devicecheck=.*/do.devicecheck=0/' AnyKernel3/anykernel.sh
+          for f in Image.gz-dtb Image-dtb Image.gz Image; do
+            [ -f out/arch/arm64/boot/$f ] && cp out/arch/arm64/boot/$f AnyKernel3/$f && break
+          done
+          [ -f out/arch/arm64/boot/dtbo.img ] && cp out/arch/arm64/boot/dtbo.img AnyKernel3/dtbo.img
 
       - name: Upload kernel to artifact
         uses: actions/upload-artifact@v4
