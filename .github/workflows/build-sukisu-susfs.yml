@@ -1,0 +1,158 @@
+name: Build Kernel (SukiSU-Ultra + SUSFS) for nio 4.19
+
+# 路线：SukiSU-Ultra 的 susfs 分支（SUSFS 已内建，非 GKI 支持）
+# 放到 .github/workflows/ 下，Actions 手动触发。config.env 不用改。
+
+on:
+  workflow_dispatch:
+    inputs:
+      sukisu_ref:
+        description: "SukiSU-Ultra 分支/标签（留空=自动探测）"
+        required: false
+        default: ""
+
+env:
+  KERNEL_SOURCE: "https://github.com/Aessd/kernel_motorola_sm8250.git"
+  KERNEL_SOURCE_BRANCH: "erofs"
+  KERNEL_CONFIG: "nio_defconfig"
+  ANYKERNEL_SOURCE: "https://github.com/osm0sis/AnyKernel3.git"
+  ANYKERNEL_SOURCE_BRANCH: "master"
+  SUKISU_REPO: "https://github.com/SukiSU-Ultra/SukiSU-Ultra.git"
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host deps (container 内)
+        run: |
+          apt-get update
+          apt-get install -y git curl ca-certificates python2 libncurses5 libselinux1-dev \
+            patch bc bison flex build-essential cpio kmod rsync xz-utils zip unzip file
+
+      - name: Pull toolchain
+        run: |
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 aarch64-linux-android-4.9
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 arm-linux-androideabi-4.9
+          git clone --depth=1 https://github.com/xiangfeidexiaohuo/Snapdragon-LLVM.git clang
+
+      - name: Pull kernel source
+        run: |
+          git clone --depth=1 -b "${KERNEL_SOURCE_BRANCH}" "${KERNEL_SOURCE}" kernel-source
+
+      - name: Clone SukiSU-Ultra (auto-pick branch)
+        run: |
+          set -e
+          REF="${{ github.event.inputs.sukisu_ref }}"
+          if [ -n "$REF" ]; then
+            git clone --depth=1 -b "$REF" "${SUKISU_REPO}" KernelSU
+          else
+            for TRY in susfs-main susfs-dev builtin dev main; do
+              echo "== try branch: $TRY =="
+              if git clone --depth=1 -b "$TRY" "${SUKISU_REPO}" KernelSU 2>/dev/null; then
+                echo "SUKISU_REF=$TRY" >> $GITHUB_ENV
+                echo "picked: $TRY"
+                break
+              fi
+              rm -rf KernelSU
+            done
+          fi
+          test -d KernelSU/kernel || { echo "::error::SukiSU 克隆失败"; exit 1; }
+          echo "--- kernel 目录 ---"
+          ls KernelSU/kernel | head -20
+
+      - name: Integrate into kernel tree (symlink + Makefile/Kconfig)
+        run: |
+          set -e
+          cd kernel-source
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          ls -l drivers/kernelsu
+          echo "--- KSU 侧 SUSFS 选项 ---"
+          grep -n 'config KSU_SUSFS' KernelSU/kernel/Kconfig | head -20 || echo "(该分支 Kconfig 里没有 KSU_SUSFS 前缀，SUSFS 可能默认编入)"
+
+      - name: Enable config
+        run: |
+          set -e
+          cd kernel-source
+          cat >> arch/arm64/configs/${KERNEL_CONFIG} <<'EOF'
+
+          # ---- KernelSU (SukiSU-Ultra, non-GKI manual hook) ----
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          # CONFIG_KSU_KPROBE_HOOKS is not set
+          # CONFIG_KPM is not set
+
+          # ---- 老内核必需 ----
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_OVERLAY_FS_METACOPY=y
+          EOF
+
+      - name: Configure + validate
+        run: |
+          set -e
+          export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
+          cd kernel-source
+          make ARCH=arm64 O=../out \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
+            ${KERNEL_CONFIG}
+
+          echo "=== 配置校验 ==="
+          grep -E '^CONFIG_KSU' ../out/.config || true
+          grep -E '^CONFIG_OVERLAY_FS' ../out/.config || true
+          grep -q '^CONFIG_KSU=y' ../out/.config || { echo "::error::CONFIG_KSU 未生效"; exit 1; }
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' ../out/.config || { echo "::error::CONFIG_KSU_MANUAL_HOOK 未生效"; exit 1; }
+
+      - name: Build kernel
+        run: |
+          set -e
+          export KBUILD_BUILD_USER="hiahia"
+          export KBUILD_BUILD_HOST="workbuddy"
+          export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
+          cd kernel-source
+          make -j$(nproc --all) ARCH=arm64 O=../out \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-
+
+      - name: Verify SUSFS inside kernel
+        run: |
+          set -e
+          echo "=== vmlinux 里的 SUSFS 标识 ==="
+          if strings out/vmlinux | grep -q 'SUSFS_VERSION'; then
+            strings out/vmlinux | grep -m3 'SUSFS_VERSION'
+          else
+            echo "::error::vmlinux 里找不到 SUSFS_VERSION，SUSFS 可能未编入"
+            strings out/vmlinux | grep -i susfs | head -10
+            exit 1
+          fi
+          echo "=== susfs 相关符号数量 ==="
+          grep -ac 'susfs' out/vmlinux || true
+          echo "=== KSU 版本字符串 ==="
+          strings out/vmlinux | grep -m3 -i 'KernelSU' || true
+
+      - name: Package AnyKernel3
+        run: |
+          set -e
+          git clone --depth=1 -b "${ANYKERNEL_SOURCE_BRANCH}" "${ANYKERNEL_SOURCE}" AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/.github AnyKernel3/LICENSE AnyKernel3/README.md
+          for f in Image.gz-dtb Image-dtb Image.gz Image; do
+            if [ -f "out/arch/arm64/boot/$f" ]; then cp "out/arch/arm64/boot/$f" AnyKernel3/"$f"; echo "kernel: $f"; break; fi
+          done
+          [ -f out/arch/arm64/boot/dtbo.img ] && cp out/arch/arm64/boot/dtbo.img AnyKernel3/dtbo.img || true
+          ls -l AnyKernel3/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3_sukisu_susfs
+          path: AnyKernel3/*
