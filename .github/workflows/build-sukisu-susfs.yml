@@ -81,33 +81,41 @@ jobs:
           echo "--- KSU Kconfig options ---"
           grep -nE '^config KSU' KernelSU/kernel/Kconfig
 
-      # builtin 分支只带 SUSFS 的 supercall/钩子胶水，
-      # 编译日志会明确提示 "You have not integrated susfs in your kernel yet."
-      # 所以这里补上 SUSFS 本体：susfs.c / susfs.h + 内核侧 19 个文件的钩子补丁
-      - name: Integrate SUSFS core (susfs.c + hooks)
+      # builtin 分支只带 SUSFS 的 supercall 胶水，本体要自己补。
+      # 4.19 树上 p50 补丁有 5 个 hunk 会 reject（已实测），下面用脚本补齐：
+      #   sched.h        → 补 task_struct 字段（优先复用 ANDROID_KABI_RESERVE 槽位）
+      #   task_mmu.c     → 补 susfs_def.h 头文件引用
+      #   readdir.c      → 补 compat_fillonedir 的 SUS_PATH 过滤
+      #   overlayfs/readdir.c、notify/fdinfo.c → 跳过（本内核不开 SUS_OVERLAYFS，
+      #                                           fdinfo 依赖的 inotify_mark_user_mask 4.19 没有）
+      - name: Integrate SUSFS core (susfs.c + headers + hooks + reject fix)
         run: |
           set -e
           git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git susfs-src
           cp susfs-src/kernel_patches/fs/susfs.c kernel-source/fs/
-          cp susfs-src/kernel_patches/include/linux/susfs.h kernel-source/include/linux/
+          cp susfs-src/kernel_patches/include/linux/susfs.h     kernel-source/include/linux/
+          cp susfs-src/kernel_patches/include/linux/susfs_def.h kernel-source/include/linux/
           echo "--- susfs.c 到位性检查 ---"
           grep -c 'susfs_init' kernel-source/fs/susfs.c
           grep -m2 'SUSFS_VERSION' kernel-source/fs/susfs.c || true
 
           cd kernel-source
           P="../susfs-src/kernel_patches/50_add_susfs_in_kernel-4.19.patch"
-          if patch -p1 --forward --dry-run < "$P" > /tmp/dry.log 2>&1; then
-            echo "dry-run OK, applying..."
-            patch -p1 --forward < "$P"
-          else
-            echo "::error::SUSFS 内核补丁无法干净应用，下面是 dry-run 输出与 reject"
-            cat /tmp/dry.log
-            patch -p1 --forward < "$P" || true
-            find . -name '*.rej' -print -exec head -30 {} \;
-            exit 1
-          fi
-          echo "--- fs/Makefile 是否注册 susfs.o ---"
-          grep -n 'susfs' fs/Makefile || echo "(补丁未动 fs/Makefile，由 Kbuild 自动发现)"
+          patch -p1 --forward < "$P" || echo "!! 部分 hunk 失败，下面脚本补齐"
+
+          echo "=== 原始 reject 清单 ==="
+          find . -name '*.rej' | sort
+
+          echo 'aW1wb3J0IHN5cwoKCmRlZiByZWFkKHApOgogICAgcmV0dXJuIG9wZW4ocCwgZW5jb2Rpbmc9J3V0Zi04JywgZXJyb3JzPSdpZ25vcmUnKS5yZWFkKCkKCgpkZWYgd3JpdGUocCwgcyk6CiAgICBvcGVuKHAsICd3JywgZW5jb2Rpbmc9J3V0Zi04Jykud3JpdGUocykKCgplcnJvcnMgPSBbXQoKIyAxKSBpbmNsdWRlL2xpbnV4L3NjaGVkLmggLS0tIHRhc2tfc3RydWN0IGZpZWxkcwpwID0gJ2luY2x1ZGUvbGludXgvc2NoZWQuaCcKcyA9IHJlYWQocCkKaWYgJ3N1c2ZzX3Rhc2tfc3RhdGUnIG5vdCBpbiBzOgogICAgZG9uZSA9IEZhbHNlCiAgICBpZiAnQU5EUk9JRF9LQUJJX1JFU0VSVkUoNiknIGluIHMgYW5kICdBTkRST0lEX0tBQklfUkVTRVJWRSg4KScgaW4gczoKICAgICAgICBzID0gcy5yZXBsYWNlKCdBTkRST0lEX0tBQklfUkVTRVJWRSg2KTsnLAogICAgICAgICAgICAgICAgICAgICAgJyNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTXG5cdEFORFJPSURfS0FCSV9VU0UoNiwgdTY0IHN1c2ZzX3Rhc2tfc3RhdGUpO1xuI2Vsc2Vcblx0QU5EUk9JRF9LQUJJX1JFU0VSVkUoNik7XG4jZW5kaWYnLCAxKQogICAgICAgIHMgPSBzLnJlcGxhY2UoJ0FORFJPSURfS0FCSV9SRVNFUlZFKDgpOycsCiAgICAgICAgICAgICAgICAgICAgICAnI2lmZGVmIENPTkZJR19LU1VfU1VTRlNcblx0QU5EUk9JRF9LQUJJX1VTRSg4LCB1NjQgc3VzZnNfbGFzdF9mYWtlX21udF9pZCk7XG4jZWxzZVxuXHRBTkRST0lEX0tBQklfUkVTRVJWRSg4KTtcbiNlbmRpZicsIDEpCiAgICAgICAgZG9uZSA9ICdzdXNmc190YXNrX3N0YXRlJyBpbiBzCiAgICAgICAgcHJpbnQoJ3NjaGVkLmg6IEtBQkkgc2xvdCBwYXRoJywgJ09LJyBpZiBkb25lIGVsc2UgJ0ZBSUxFRCcpCiAgICBpZiBub3QgZG9uZToKICAgICAgICBpID0gcy5pbmRleCgnc3RydWN0IHRhc2tfc3RydWN0IHsnKQogICAgICAgIGogPSBzLmluZGV4KCdcbicsIGkpICsgMQogICAgICAgIHMgPSBzWzpqXSArICdcbiNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTXG5cdHU2NCBzdXNmc190YXNrX3N0YXRlO1xuXHR1NjQgc3VzZnNfbGFzdF9mYWtlX21udF9pZDtcbiNlbmRpZlxuJyArIHNbajpdCiAgICAgICAgcHJpbnQoJ3NjaGVkLmg6IHBsYWluIGZpZWxkcyBwYXRoJykKICAgIHdyaXRlKHAsIHMpCmVsc2U6CiAgICBwcmludCgnc2NoZWQuaDogYWxyZWFkeSBwYXRjaGVkJykKCiMgMikgZnMvcHJvYy90YXNrX21tdS5jIC0tLSBzdXNmc19kZWYuaApwID0gJ2ZzL3Byb2MvdGFza19tbXUuYycKcyA9IHJlYWQocCkKaWYgJ3N1c2ZzX2RlZi5oJyBub3QgaW4gczoKICAgIGZvciBhbmNob3IgaW4gKCcjaW5jbHVkZSA8bGludXgvbW1faW5saW5lLmg+JywgJyNpbmNsdWRlIDxsaW51eC91YWNjZXNzLmg+JywgJyNpbmNsdWRlIDxsaW51eC9wa2V5cy5oPicpOgogICAgICAgIGlmIGFuY2hvciBpbiBzOgogICAgICAgICAgICBzID0gcy5yZXBsYWNlKGFuY2hvciwKICAgICAgICAgICAgICAgICAgICAgICAgICBhbmNob3IgKyAnXG4jaWZkZWYgQ09ORklHX0tTVV9TVVNGU19TVVNfS1NUQVRcbiNpbmNsdWRlIDxsaW51eC9zdXNmc19kZWYuaD5cbiNlbmRpZicsCiAgICAgICAgICAgICAgICAgICAgICAgICAgMSkKICAgICAgICAgICAgd3JpdGUocCwgcykKICAgICAgICAgICAgcHJpbnQoJ3Rhc2tfbW11LmM6IGluY2x1ZGUgYWRkZWQgYWZ0ZXInLCBhbmNob3IpCiAgICAgICAgICAgIGJyZWFrCiAgICBlbHNlOgogICAgICAgIGVycm9ycy5hcHBlbmQoJ3Rhc2tfbW11LmMgYW5jaG9yIG5vdCBmb3VuZCcpCmVsc2U6CiAgICBwcmludCgndGFza19tbXUuYzogYWxyZWFkeSBwYXRjaGVkJykKCiMgMykgZnMvcmVhZGRpci5jIC0tLSBjb21wYXRfZmlsbG9uZWRpciBTVVNfUEFUSCBmaWx0ZXIKcCA9ICdmcy9yZWFkZGlyLmMnCnMgPSByZWFkKHApCmlmICdzdXNmc19zdXNfaW5vX2Zvcl9maWxsZGlyNjQnIG5vdCBpbiBzOgogICAgZmkgPSBzLmZpbmQoJ3N0YXRpYyBpbnQgY29tcGF0X2ZpbGxvbmVkaXInKQogICAgaWYgZmkgPCAwOgogICAgICAgIGVycm9ycy5hcHBlbmQoJ3JlYWRkaXIuYzogY29tcGF0X2ZpbGxvbmVkaXIgbm90IGZvdW5kJykKICAgIGVsc2U6CiAgICAgICAgYW5jaG9yID0gJ1x0aWYgKGJ1Zi0+cmVzdWx0KVxuXHRcdHJldHVybiAtRUlOVkFMOycKICAgICAgICBrID0gcy5maW5kKGFuY2hvciwgZmkpCiAgICAgICAgaWYgayA8IDA6CiAgICAgICAgICAgIGVycm9ycy5hcHBlbmQoJ3JlYWRkaXIuYzogYW5jaG9yIG5vdCBmb3VuZCBpbnNpZGUgY29tcGF0X2ZpbGxvbmVkaXInKQogICAgICAgIGVsc2U6CiAgICAgICAgICAgIGlucyA9ICgnXHRpZiAoYnVmLT5yZXN1bHQpXG5cdFx0cmV0dXJuIC1FSU5WQUw7XG4nCiAgICAgICAgICAgICAgICAgICAnI2lmZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEhcbicKICAgICAgICAgICAgICAgICAgICdcdGlmIChsaWtlbHkoY3VycmVudC0+c3VzZnNfdGFza19zdGF0ZSAmIFRBU0tfU1RSVUNUX05PTl9ST09UX1VTRVJfQVBQX1BST0MpICYmIHN1c2ZzX3N1c19pbm9fZm9yX2ZpbGxkaXI2NChpbm8pKSB7XG4nCiAgICAgICAgICAgICAgICAgICAnXHRcdHJldHVybiAwO1xuJwogICAgICAgICAgICAgICAgICAgJ1x0fVxuJwogICAgICAgICAgICAgICAgICAgJyNlbmRpZicpCiAgICAgICAgICAgIHMgPSBzWzprXSArIGlucyArIHNbayArIGxlbihhbmNob3IpOl0KICAgICAgICAgICAgd3JpdGUocCwgcykKICAgICAgICAgICAgcHJpbnQoJ3JlYWRkaXIuYzogY29tcGF0X2ZpbGxvbmVkaXIgcGF0Y2hlZCcpCmVsc2U6CiAgICBwcmludCgncmVhZGRpci5jOiBhbHJlYWR5IHBhdGNoZWQnKQoKaWYgZXJyb3JzOgogICAgZm9yIGUgaW4gZXJyb3JzOgogICAgICAgIHByaW50KCdFUlJPUjonLCBlKQogICAgc3lzLmV4aXQoMSkK' | base64 -d > /tmp/fix_susfs.py
+          python3 /tmp/fix_susfs.py
+
+          echo "=== 清理剩余 reject ==="
+          find . -name '*.rej' -delete
+          echo "=== 修复结果校验 ==="
+          grep -c 'susfs_task_state' include/linux/sched.h
+          grep -c 'susfs_def.h' fs/proc/task_mmu.c
+          grep -c 'susfs_sus_ino_for_filldir64' fs/readdir.c
+          grep -n 'susfs' fs/Makefile || true
 
       - name: Enable config
         run: |
