@@ -32,6 +32,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y git curl ca-certificates python2 libncurses5 libselinux1-dev \
+            libssl-dev libelf-dev zlib1g-dev \
             patch bc bison flex build-essential cpio kmod rsync xz-utils zip unzip file
 
       - name: Pull toolchain
@@ -79,6 +80,34 @@ jobs:
           test -f drivers/kernelsu/Kconfig || { echo "::error::drivers/kernelsu/Kconfig missing (dangling symlink)"; exit 1; }
           echo "--- KSU Kconfig options ---"
           grep -nE '^config KSU' KernelSU/kernel/Kconfig
+
+      # builtin 分支只带 SUSFS 的 supercall/钩子胶水，
+      # 编译日志会明确提示 "You have not integrated susfs in your kernel yet."
+      # 所以这里补上 SUSFS 本体：susfs.c / susfs.h + 内核侧 19 个文件的钩子补丁
+      - name: Integrate SUSFS core (susfs.c + hooks)
+        run: |
+          set -e
+          git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git susfs-src
+          cp susfs-src/kernel_patches/fs/susfs.c kernel-source/fs/
+          cp susfs-src/kernel_patches/include/linux/susfs.h kernel-source/include/linux/
+          echo "--- susfs.c 到位性检查 ---"
+          grep -c 'susfs_init' kernel-source/fs/susfs.c
+          grep -m2 'SUSFS_VERSION' kernel-source/fs/susfs.c || true
+
+          cd kernel-source
+          P="../susfs-src/kernel_patches/50_add_susfs_in_kernel-4.19.patch"
+          if patch -p1 --forward --dry-run < "$P" > /tmp/dry.log 2>&1; then
+            echo "dry-run OK, applying..."
+            patch -p1 --forward < "$P"
+          else
+            echo "::error::SUSFS 内核补丁无法干净应用，下面是 dry-run 输出与 reject"
+            cat /tmp/dry.log
+            patch -p1 --forward < "$P" || true
+            find . -name '*.rej' -print -exec head -30 {} \;
+            exit 1
+          fi
+          echo "--- fs/Makefile 是否注册 susfs.o ---"
+          grep -n 'susfs' fs/Makefile || echo "(补丁未动 fs/Makefile，由 Kbuild 自动发现)"
 
       - name: Enable config
         run: |
@@ -147,19 +176,17 @@ jobs:
       # 所以用「对象文件 + 字符串痕迹」双路判定，避免误报
       - name: Verify SUSFS actually built
         run: |
-          set +e
-          echo "=== 1) kernelsu 输出目录 ==="
+          set -e
+          echo "=== 1) fs/susfs.o（最硬的证据）==="
+          test -f out/fs/susfs.o || { echo "::error::out/fs/susfs.o 不存在，SUSFS 本体没编进去"; ls out/fs | head -20; exit 1; }
+          ls -l out/fs/susfs.o
+          echo "=== 2) kernelsu 输出目录 ==="
           ls -l out/drivers/kernelsu/ 2>/dev/null | head -10
-          echo "=== 2) feature 下的 .o ==="
-          ls -l out/drivers/kernelsu/feature/*.o 2>/dev/null | head -15
           echo "=== 3) vmlinux 里的 SUSFS 痕迹 ==="
           strings out/vmlinux | grep -iE 'SUSFS_VERSION|sus_path|sus_mount|sus_kstat|susfs' | head -12
           CNT=$(strings out/vmlinux | grep -ciE 'susfs|sus_path|sus_mount|sus_kstat')
           echo "susfs related strings: $CNT"
-          if [ "$CNT" -lt 3 ]; then
-            echo "::error::vmlinux 里几乎没有 SUSFS 痕迹，SUSFS 可能没编进去"
-            exit 1
-          fi
+          [ "$CNT" -ge 3 ] || { echo "::error::vmlinux 里几乎没有 SUSFS 痕迹"; exit 1; }
           echo "OK: SUSFS built in"
 
       - name: Package AnyKernel3
