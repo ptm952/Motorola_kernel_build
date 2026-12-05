@@ -1,6 +1,6 @@
 name: Build Kernel (SukiSU-Ultra + SUSFS) for nio 4.19
 
-# 路线：SukiSU-Ultra 的 susfs 分支（SUSFS 已内建，非 GKI 支持）
+# 路线：SukiSU-Ultra 的 builtin 分支（SUSFS 已内建，支持非 GKI）
 # 放到 .github/workflows/ 下，Actions 手动触发。config.env 不用改。
 
 on:
@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install host deps (container 内)
+      - name: Install host deps (in container)
         run: |
           apt-get update
           apt-get install -y git curl ca-certificates python2 libncurses5 libselinux1-dev \
@@ -44,26 +44,29 @@ jobs:
         run: |
           git clone --depth=1 -b "${KERNEL_SOURCE_BRANCH}" "${KERNEL_SOURCE}" kernel-source
 
-      - name: Clone SukiSU-Ultra (auto-pick branch)
+      # 修正 1：SukiSU 必须克隆到 kernel-source 内部，
+      # 否则 drivers/kernelsu -> ../KernelSU/kernel 悬空（上一轮失败点）
+      - name: Clone SukiSU-Ultra into kernel-source
         run: |
           set -e
           REF="${{ github.event.inputs.sukisu_ref }}"
           if [ -n "$REF" ]; then
-            git clone --depth=1 -b "$REF" "${SUKISU_REPO}" KernelSU
+            git clone --depth=1 -b "$REF" "${SUKISU_REPO}" kernel-source/KernelSU
+            echo "SUKISU_REF=$REF" >> $GITHUB_ENV
           else
-            for TRY in susfs-main susfs-dev builtin dev main; do
+            for TRY in builtin susfs-main susfs-dev dev main; do
               echo "== try branch: $TRY =="
-              if git clone --depth=1 -b "$TRY" "${SUKISU_REPO}" KernelSU 2>/dev/null; then
+              if git clone --depth=1 -b "$TRY" "${SUKISU_REPO}" kernel-source/KernelSU 2>/dev/null; then
                 echo "SUKISU_REF=$TRY" >> $GITHUB_ENV
                 echo "picked: $TRY"
                 break
               fi
-              rm -rf KernelSU
+              rm -rf kernel-source/KernelSU
             done
           fi
-          test -d KernelSU/kernel || { echo "::error::SukiSU 克隆失败"; exit 1; }
-          echo "--- kernel 目录 ---"
-          ls KernelSU/kernel | head -20
+          test -d kernel-source/KernelSU/kernel || { echo "::error::SukiSU clone failed"; exit 1; }
+          echo "--- KernelSU/kernel ---"
+          ls kernel-source/KernelSU/kernel | head -25
 
       - name: Integrate into kernel tree (symlink + Makefile/Kconfig)
         run: |
@@ -72,23 +75,39 @@ jobs:
           ln -sfn ../KernelSU/kernel drivers/kernelsu
           grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "--- symlink check ---"
           ls -l drivers/kernelsu
-          echo "--- KSU 侧 SUSFS 选项 ---"
-          grep -n 'config KSU_SUSFS' KernelSU/kernel/Kconfig | head -20 || echo "(该分支 Kconfig 里没有 KSU_SUSFS 前缀，SUSFS 可能默认编入)"
+          test -f drivers/kernelsu/Kconfig || { echo "::error::drivers/kernelsu/Kconfig missing (dangling symlink)"; exit 1; }
+          echo "--- KSU Kconfig options ---"
+          grep -nE '^config KSU' KernelSU/kernel/Kconfig
 
       - name: Enable config
         run: |
           set -e
           cd kernel-source
+          # 修正 2：builtin 分支没有 KSU_MANUAL_HOOK；
+          # KSU_SUSFS 依赖 THREAD_INFO_IN_TASK，不置它 SUSFS 会被静默关闭
           cat >> arch/arm64/configs/${KERNEL_CONFIG} <<'EOF'
 
-          # ---- KernelSU (SukiSU-Ultra, non-GKI manual hook) ----
+          # ---- KernelSU (SukiSU-Ultra builtin) ----
           CONFIG_KSU=y
-          CONFIG_KSU_MANUAL_HOOK=y
-          # CONFIG_KSU_KPROBE_HOOKS is not set
-          # CONFIG_KPM is not set
+          CONFIG_KSU_DEBUG=n
+          CONFIG_KPM=n
 
-          # ---- 老内核必需 ----
+          # ---- SUSFS ----
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+
+          # ---- 4.19 required ----
+          CONFIG_THREAD_INFO_IN_TASK=y
           CONFIG_KALLSYMS=y
           CONFIG_KALLSYMS_ALL=y
           CONFIG_OVERLAY_FS=y
@@ -106,11 +125,13 @@ jobs:
             CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
             ${KERNEL_CONFIG}
 
-          echo "=== 配置校验 ==="
+          echo "=== config check ==="
           grep -E '^CONFIG_KSU' ../out/.config || true
+          grep -E '^CONFIG_THREAD_INFO_IN_TASK' ../out/.config || true
           grep -E '^CONFIG_OVERLAY_FS' ../out/.config || true
-          grep -q '^CONFIG_KSU=y' ../out/.config || { echo "::error::CONFIG_KSU 未生效"; exit 1; }
-          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' ../out/.config || { echo "::error::CONFIG_KSU_MANUAL_HOOK 未生效"; exit 1; }
+          grep -q '^CONFIG_KSU=y' ../out/.config || { echo "::error::CONFIG_KSU not set"; exit 1; }
+          grep -q '^CONFIG_KSU_SUSFS=y' ../out/.config || { echo "::error::CONFIG_KSU_SUSFS not set (check THREAD_INFO_IN_TASK)"; exit 1; }
+          grep -q '^CONFIG_THREAD_INFO_IN_TASK=y' ../out/.config || { echo "::error::THREAD_INFO_IN_TASK not set"; exit 1; }
 
       - name: Build kernel
         run: |
@@ -127,17 +148,17 @@ jobs:
       - name: Verify SUSFS inside kernel
         run: |
           set -e
-          echo "=== vmlinux 里的 SUSFS 标识 ==="
+          echo "=== SUSFS marker ==="
           if strings out/vmlinux | grep -q 'SUSFS_VERSION'; then
             strings out/vmlinux | grep -m3 'SUSFS_VERSION'
           else
-            echo "::error::vmlinux 里找不到 SUSFS_VERSION，SUSFS 可能未编入"
+            echo "::error::SUSFS_VERSION not found in vmlinux"
             strings out/vmlinux | grep -i susfs | head -10
             exit 1
           fi
-          echo "=== susfs 相关符号数量 ==="
-          grep -ac 'susfs' out/vmlinux || true
-          echo "=== KSU 版本字符串 ==="
+          echo "=== susfs strings count ==="
+          strings out/vmlinux | grep -ci susfs || true
+          echo "=== KSU marker ==="
           strings out/vmlinux | grep -m3 -i 'KernelSU' || true
 
       - name: Package AnyKernel3
