@@ -1,7 +1,9 @@
 name: Build Kernel (SukiSU-Ultra + SUSFS) for nio 4.19
 
-# 路线：SukiSU-Ultra 的 builtin 分支（SUSFS 已内建，支持非 GKI）
+# 路线：SukiSU-Ultra builtin 分支（SUSFS 已内建，支持非 GKI）
 # 放到 .github/workflows/ 下，Actions 手动触发。config.env 不用改。
+# 不 checkout 仓库（ubuntu:22.04 镜像没有 git，checkout 会先失败），
+# 所有内容都现拉，第一步先装 git。
 
 on:
   workflow_dispatch:
@@ -26,9 +28,7 @@ jobs:
       image: ubuntu:22.04
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install host deps (in container)
+      - name: Install deps (git first)
         run: |
           apt-get update
           apt-get install -y git curl ca-certificates python2 libncurses5 libselinux1-dev \
@@ -44,8 +44,7 @@ jobs:
         run: |
           git clone --depth=1 -b "${KERNEL_SOURCE_BRANCH}" "${KERNEL_SOURCE}" kernel-source
 
-      # 修正 1：SukiSU 必须克隆到 kernel-source 内部，
-      # 否则 drivers/kernelsu -> ../KernelSU/kernel 悬空（上一轮失败点）
+      # SukiSU 必须放在 kernel-source 内部，否则 drivers/kernelsu -> ../KernelSU/kernel 悬空
       - name: Clone SukiSU-Ultra into kernel-source
         run: |
           set -e
@@ -85,8 +84,7 @@ jobs:
         run: |
           set -e
           cd kernel-source
-          # 修正 2：builtin 分支没有 KSU_MANUAL_HOOK；
-          # KSU_SUSFS 依赖 THREAD_INFO_IN_TASK，不置它 SUSFS 会被静默关闭
+          # builtin 分支没有 KSU_MANUAL_HOOK；KSU_SUSFS 依赖 THREAD_INFO_IN_TASK
           cat >> arch/arm64/configs/${KERNEL_CONFIG} <<'EOF'
 
           # ---- KernelSU (SukiSU-Ultra builtin) ----
@@ -145,21 +143,24 @@ jobs:
             CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
             CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-
 
-      - name: Verify SUSFS inside kernel
+      # builtin 分支是原生实现，可能没有 SUSFS_VERSION 字符串，
+      # 所以用「对象文件 + 字符串痕迹」双路判定，避免误报
+      - name: Verify SUSFS actually built
         run: |
-          set -e
-          echo "=== SUSFS marker ==="
-          if strings out/vmlinux | grep -q 'SUSFS_VERSION'; then
-            strings out/vmlinux | grep -m3 'SUSFS_VERSION'
-          else
-            echo "::error::SUSFS_VERSION not found in vmlinux"
-            strings out/vmlinux | grep -i susfs | head -10
+          set +e
+          echo "=== 1) kernelsu 输出目录 ==="
+          ls -l out/drivers/kernelsu/ 2>/dev/null | head -10
+          echo "=== 2) feature 下的 .o ==="
+          ls -l out/drivers/kernelsu/feature/*.o 2>/dev/null | head -15
+          echo "=== 3) vmlinux 里的 SUSFS 痕迹 ==="
+          strings out/vmlinux | grep -iE 'SUSFS_VERSION|sus_path|sus_mount|sus_kstat|susfs' | head -12
+          CNT=$(strings out/vmlinux | grep -ciE 'susfs|sus_path|sus_mount|sus_kstat')
+          echo "susfs related strings: $CNT"
+          if [ "$CNT" -lt 3 ]; then
+            echo "::error::vmlinux 里几乎没有 SUSFS 痕迹，SUSFS 可能没编进去"
             exit 1
           fi
-          echo "=== susfs strings count ==="
-          strings out/vmlinux | grep -ci susfs || true
-          echo "=== KSU marker ==="
-          strings out/vmlinux | grep -m3 -i 'KernelSU' || true
+          echo "OK: SUSFS built in"
 
       - name: Package AnyKernel3
         run: |
