@@ -700,6 +700,9 @@ rep("fs/namespace.c",
 
 _sus_ns_tail = r'''
 #ifdef CONFIG_KSU_SUSFS
+/* 这两个 helper 是 fs/susfs.c extern 引用的，任何变体都要生成；
+ * SUSFS_SKIP=all 时顶部的 susfs_def.h include 会被跳过，所以这里自带一份。 */
+#include <linux/susfs_def.h>
 /*
  * 从一个 mount 往上爬到第一个非 sus 的 mount，返回它的 mnt_id。
  * mount hash 锁保护父链，避免 rename/umount 竞争。
