@@ -1308,6 +1308,33 @@ rep("mm/memory.c",
 
 
 # ---------------------------------------------------------------- kernel/sys.c
+# 【关键】SUSFS 模式下管理器的 fd 是由 handle_zygote_setresuid() 装的
+# （lsm_hook.c：is_uid_manager(ruid) -> ksu_install_fd()），而它挂在
+# ksu_handle_setresuid() 上，必须从 __sys_setresuid() 调用。
+# 漏掉这条的后果：
+#   1) 管理器拿不到 fd -> 一直显示"没检测到 SukiSU 内核"；
+#   2) zygote 派生的 App 不会被标记 TIF_PROC_UMOUNTED / TIF_PROC_NO_SU
+#      -> SUS_PATH / SUS_MOUNT / SUS_KSTAT / SUS_MAP 对 App 全部空转。
+rep("kernel/sys.c",
+    "long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)\n{\n",
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n"
+    "#endif\n\n"
+    "long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)\n{\n",
+    "ksys.setresuid.extern")
+
+rep("kernel/sys.c",
+    "\tkuid_t kruid, keuid, ksuid;\n\n\tkruid = make_kuid(ns, ruid);\n",
+    "\tkuid_t kruid, keuid, ksuid;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\t/* SUSFS 模式下靠它给 zygote 派生的 App 打标记，并给管理器装 fd */\n"
+    "\t(void)ksu_handle_setresuid(ruid, euid, suid);\n"
+    "#endif\n\n"
+    "\tkruid = make_kuid(ns, ruid);\n",
+    "ksys.setresuid.call")
+
+# newuname 那段保持原样
+
 # 必须带 static key 守卫！susfs_spoof_uname() 内部没有任何保护，会无条件
 # strscpy(tmp->release, my_uname.release, ...)；而 my_uname 在用户态调
 # CMD_SUSFS_SET_UNAME 之前是全零静态结构 -> 每次 uname() 都把 release/version
