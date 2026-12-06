@@ -788,13 +788,16 @@ rep("fs/proc_namespace.c",
 
 
 # ---------------------------------------------------------------- fs/proc/fd.c
+# 注意：extern 里用到 struct mount，必须放在 ../mount.h 之后。
+# 放在前面时 clang 会把形参里的 struct mount 当成"仅在本声明内可见"的另一个类型，
+# 调用处就报 incompatible pointer types passing 'struct mount *' to parameter of type 'struct mount *'。
 rep("fs/proc/fd.c",
-    "#include <linux/proc_fs.h>\n\n#include \"../mount.h\"",
-    "#include <linux/proc_fs.h>\n"
-    "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n\n"
+    "#include \"../mount.h\"\n#include \"internal.h\"\n#include \"fd.h\"\n",
+    "#include \"../mount.h\"\n#include \"internal.h\"\n#include \"fd.h\"\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n"
     "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
     "extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);\n"
-    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n#include \"../mount.h\"",
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
     "procfd.includes")
 
 rep("fs/proc/fd.c",
@@ -1322,6 +1325,7 @@ rep("kernel/reboot.c",
     "#endif\n\n"
     "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,\n"
     "\t\tvoid __user *, arg)\n{\n"
+    "\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);\n"
     "\tchar buffer[256];\n\tint ret = 0;\n\n"
     "#ifdef CONFIG_KSU_SUSFS\n"
     "\t/* supercall：ksud 通过 magic reboot 跟内核通讯，4.19 没有 prctl 通道 */\n"
