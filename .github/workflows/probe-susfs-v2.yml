@@ -127,6 +127,10 @@ jobs:
           cd kernel-source
           $MK prepare 2>&1 | tail -5
           $MK init/version.o 2>&1 | tail -8 || true
+          # SELinux 的 flask.h / av_permissions.h 也是构建时生成的，
+          # drivers/kernelsu/selinux/sepolicy.h 会 include 到 policydb.h -> security.h -> flask.h
+          $MK security/selinux/ 2>&1 | tail -12 || true
+          ls -l ../out/security/selinux/flask.h ../out/security/selinux/av_permissions.h 2>&1 || true
           if [ ! -f ../out/include/generated/compile.h ]; then
             echo "!! compile.h 未生成，写最小桩"
             mkdir -p ../out/include/generated
