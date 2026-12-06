@@ -210,10 +210,11 @@ jobs:
             fs/proc/base.o fs/proc_namespace.o fs/proc/cmdline.o mm/memory.o \
             kernel/sys.o kernel/kallsyms.o kernel/reboot.o \
             block/ioprio.o drivers/input/input.o \
-            security/selinux/avc.o security/selinux/hooks.o \
-            security/selinux/selinuxfs.o security/selinux/ss/services.o \
-            security/selinux/ss/status.o \
             drivers/kernelsu/ksu_main.o 2>&1 | tee ../preflight.log
+          # 4.19 的 SELinux 是单模块 selinux.o（ss/ 不是独立 kbuild 目录，
+          # 没有 ss/Makefile），直接编 selinux.o 会把 avc/hooks/selinuxfs/
+          # services/status 全部作为依赖编出来
+          $MK security/selinux/selinux.o 2>&1 | tee -a ../preflight.log
           echo "=== preflight OK ==="
 
       - name: Preflight diagnostics (on failure only)
