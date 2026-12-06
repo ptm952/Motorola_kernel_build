@@ -188,16 +188,20 @@ rep("fs/readdir.c",
     "#include <linux/compat.h>\n\n" + SUSFS_DEF_INC + "\n#include <linux/uaccess.h>\n\n" + SUSPATH_EXTERN,
     "readdir.includes")
 
+# 注意：ilookup() 在 4.19 里有 wait_on_bit(&inode->i_state, __I_NEW)，会睡眠。
+# 早期启动时 init（uid=0）大量 readdir，无条件对每个目录项调 ilookup 会导致
+# 睡眠于非法上下文 / 自锁 -> panic（实测零钩子能开机、带上 readdir 就开不了）。
+# 所以必须先判断当前是 App uid，不是就直接走原逻辑，连 ilookup 都不碰。
 _fill_guard = """#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-	inode = ilookup(buf->sb, ino);
-	if (!inode)
-		goto orig_flow;
-	if (susfs_is_inode_sus_path(inode)) {
-		iput(inode);
-		return 0;
+	if (susfs_is_current_app_uid()) {
+		inode = ilookup(buf->sb, ino);
+		if (inode) {
+			bool susfs_hide = susfs_is_inode_sus_path(inode);
+			iput(inode);
+			if (susfs_hide)
+				return 0;
+		}
 	}
-	iput(inode);
-orig_flow:
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 """
 
@@ -415,24 +419,7 @@ rep("fs/namei.c",
     "#endif\n\n",
     "namei.may_o_create")
 
-# 4.19 的 filename_lookup 是 static，fs/stat.c、fs/open.c 拿不到；
-# 在它定义之后加一个非 static 的薄封装，供 SUSFS 的 sucompat 钩子使用。
-rep("fs/namei.c",
-    "/* Returns 0 and nd will be valid on success; Retuns error, otherwise. */\n"
-    "static int path_parentat(struct nameidata *nd, unsigned flags,\n",
-    "#ifdef CONFIG_KSU_SUSFS\n"
-    "/* filename_lookup() 在 4.19 是 static，fs/stat.c / fs/open.c 用不到。\n"
-    " * 这里给一个薄封装（内部照样走 filename_lookup，会 putname 掉 name）。 */\n"
-    "int susfs_filename_lookup(int dfd, struct filename *name, unsigned flags,\n"
-    "\t\t\t  struct path *path)\n"
-    "{\n"
-    "\treturn filename_lookup(dfd, name, flags, path, NULL);\n"
-    "}\n"
-    "EXPORT_SYMBOL(susfs_filename_lookup);\n"
-    "#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
-    "/* Returns 0 and nd will be valid on success; Retuns error, otherwise. */\n"
-    "static int path_parentat(struct nameidata *nd, unsigned flags,\n",
-    "namei.susfs_filename_lookup")
+
 
 # lookup_open：命中 sus path 的 positive dentry 直接 ENOENT
 rep("fs/namei.c",
@@ -1080,6 +1067,24 @@ ALWAYS_ON = [
      "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n\n"
      "int vfs_statfs(const struct path *path, struct kstatfs *buf)\n",
      "statfs.wrappers", 1),
+    # 4.19 的 filename_lookup 是 static，fs/stat.c / fs/open.c 的 sucompat 钩子要调它。
+    # 跳过 namei.* 时这个封装也必须保留，否则那两个文件链接失败。
+    ("fs/namei.c",
+     "/* Returns 0 and nd will be valid on success; Retuns error, otherwise. */\n"
+     "static int path_parentat(struct nameidata *nd, unsigned flags,\n",
+     "#ifdef CONFIG_KSU_SUSFS\n"
+     "/* filename_lookup() 在 4.19 是 static，fs/stat.c / fs/open.c 用不到。\n"
+     " * 这里给一个薄封装（内部照样走 filename_lookup，会 putname 掉 name）。 */\n"
+     "int susfs_filename_lookup(int dfd, struct filename *name, unsigned flags,\n"
+     "\t\t\t  struct path *path)\n"
+     "{\n"
+     "\treturn filename_lookup(dfd, name, flags, path, NULL);\n"
+     "}\n"
+     "EXPORT_SYMBOL(susfs_filename_lookup);\n"
+     "#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
+     "/* Returns 0 and nd will be valid on success; Retuns error, otherwise. */\n"
+     "static int path_parentat(struct nameidata *nd, unsigned flags,\n",
+     "namei.susfs_filename_lookup", 1),
 ]
 rep("fs/statfs.c",
     "#include <linux/compat.h>\n#include \"internal.h\"\n",
