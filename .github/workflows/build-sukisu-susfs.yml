@@ -206,6 +206,14 @@ jobs:
           EOF
             echo "SUSFS: enabled"
           else
+            # 注意：Nova 的 Kconfig 里 KSU_SUSFS 及其全部子项都是 default y，
+            # 不显式关掉会被默认打开（上一轮 .config 里冒出一堆 CONFIG_KSU_SUSFS=y 就是这个原因）。
+            # 子项都 depends on KSU_SUSFS，关掉总开关即可全部失效。
+            cat >> arch/arm64/configs/${KERNEL_CONFIG} <<'EOF'
+
+          # ---- SUSFS 显式关闭（Kconfig default y，必须反向覆盖）----
+          # CONFIG_KSU_SUSFS is not set
+          EOF
             echo "SUSFS: disabled (Nova 3.0 需要 SUSFS v2 API，4.19 只有 v1.5.5)"
           fi
 
@@ -231,6 +239,7 @@ jobs:
           else
             grep -q '^CONFIG_KSU_SUSFS=y' ../out/.config && { echo "::error::SUSFS 未请求却出现在 .config"; exit 1; }
             echo "SUSFS 未启用，符合预期"
+            grep -E 'KSU_SUSFS' ../out/.config || echo "  (.config 里没有任何 KSU_SUSFS 条目，已彻底关闭)"
           fi
 
       - name: Build kernel
