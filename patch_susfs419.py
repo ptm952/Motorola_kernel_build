@@ -1,0 +1,1398 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+SUSFS v2.4.0 -> Linux 4.19 (motorola nio / sm8250) 全量移植器
+
+为什么不用 patch -p1
+--------------------
+上游 50_add_susfs_in_gki-android12-5.10.patch 是对着 5.10 写的。打到 4.19 树上：
+  1) 13 个 hunk 直接 .rej；
+  2) 另有若干 hunk "近似匹配" 成功但落点错误，代码被塞进注释块 / 塞进无关键函数
+     （fs/exec.c 进了 set_binfmt、fs/open.c 进了注释、fs/proc/base.c 进了函数尾）；
+  3) 4.19 没有 vfs_create_mount / open_last_lookups / vfs_fstat / 3 参数 smap_gather_stats。
+所以这里改成对 4.19 源文件做**锚点精确插入**：每处插入先 assert 锚点唯一存在，
+找不到就整体失败，绝不静默跳过。
+
+stage1 放行
+-----------
+SUS_PATH  SUS_MOUNT  SUS_KSTAT  SUS_MAP  OPEN_REDIRECT
+SPOOF_UNAME  SPOOF_CMDLINE  ENABLE_LOG  HIDE_KSU_SUSFS_SYMBOLS
+另加 KSU 自身的 4.19 手工钩子：sys_reboot(supercall) / sys_read(init.rc) / execve(sucompat)
+
+暂不做（stage2/3）
+------------------
+SELinux(avc/services/hooks/selinuxfs)  PRIORITY_UID_FILTER  SUS_OVERLAYFS  fdinfo  get_anon_bdev
+
+用法
+----
+  python3 patch_susfs419.py --check     # 只校验锚点
+  python3 patch_susfs419.py             # 在 kernel 源码根目录执行，落盘
+"""
+import io
+import os
+import re
+import sys
+
+DRY = "--check" in sys.argv
+
+# ============================================================================
+# 0. fs/susfs.c / drivers/kernelsu 的 4.19 编译兼容
+# ============================================================================
+def compat_susfs_core():
+    C = "fs/susfs.c"
+    if not os.path.exists(C):
+        print("[!!] fs/susfs.c not found")
+        return
+    src = io.open(C, encoding="utf-8").read()
+    orig = src
+
+    # 1) FS_OPEN_PERM：4.19 的 fsnotify_backend.h 没有
+    if "#ifndef FS_OPEN_PERM" not in src:
+        marker = "#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG"
+        fb = ("/* 4.19 兼容：fanotify open-perm 掩码是 5.0 之后才进 fsnotify_backend.h */\n"
+              "#ifndef FS_OPEN_PERM\n#define FS_OPEN_PERM 0x00000100\n#endif\n\n")
+        if marker in src:
+            src = src.replace(marker, fb + marker, 1)
+            print("[core 1] FS_OPEN_PERM fallback ok")
+        else:
+            print("[core 1] !! marker not found")
+    else:
+        print("[core 1] already patched")
+
+    # 2) fsnotify_ops 字段名：4.19 用 handle_event，5.9+ 用 handle_inode_event
+    wrapper = r'''#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+/*
+ * 4.19 兼容层：老 handle_event 只给 NUL 结尾的文件名，这里还原成 qstr。
+ */
+static int susfs_handle_sdcard_event_legacy(struct fsnotify_group *group,
+                                            struct inode *inode, u32 mask,
+                                            const void *data, int data_type,
+                                            const unsigned char *file_name,
+                                            u32 cookie, struct fsnotify_iter_info *iter_info)
+{
+    struct qstr name;
+    const struct qstr *pname = NULL;
+
+    if (file_name) {
+        name.name = file_name;
+        name.len = strlen((const char *)file_name);
+        name.hash = full_name_hash(NULL, (const char *)file_name, name.len);
+        pname = &name;
+    }
+    return susfs_handle_sdcard_inode_event(NULL, mask, inode, NULL, pname, cookie);
+}
+#define SUSFS_FSNOTIFY_HANDLE_FIELD .handle_event = susfs_handle_sdcard_event_legacy,
+#else
+#define SUSFS_FSNOTIFY_HANDLE_FIELD .handle_inode_event = susfs_handle_sdcard_inode_event,
+#endif
+
+'''
+    head = "static const struct fsnotify_ops fsnotify_ops = {"
+    if "SUSFS_FSNOTIFY_HANDLE_FIELD" not in src:
+        if head in src:
+            src = src.replace(head, wrapper + head, 1)
+            src = re.sub(
+                r"static const struct fsnotify_ops fsnotify_ops = \{\s*\n\s*\.handle_inode_event\s*=\s*susfs_handle_sdcard_inode_event,\s*\n\};",
+                "static const struct fsnotify_ops fsnotify_ops = {\n\tSUSFS_FSNOTIFY_HANDLE_FIELD\n};",
+                src, count=1)
+            print("[core 2] fsnotify ops compat ok")
+        else:
+            print("[core 2] !! fsnotify_ops definition not found")
+    else:
+        print("[core 2] already patched")
+
+    if src != orig:
+        io.open(C, "w", encoding="utf-8").write(src)
+        print("[core] fs/susfs.c written")
+    else:
+        print("[core] fs/susfs.c unchanged")
+
+    # 3) sulog/event.c 少写了 ksu_ 前缀（4.19 没有 strncpy_from_user_nofault）
+    E = "drivers/kernelsu/sulog/event.c"
+    if os.path.exists(E):
+        e = io.open(E, encoding="utf-8").read()
+        e2 = re.sub(r"(?<!ksu_)strncpy_from_user_nofault\(arg,",
+                    "ksu_strncpy_from_user_nofault(arg,", e)
+        if e2 != e:
+            io.open(E, "w", encoding="utf-8").write(e2)
+            print("[core 3] sulog/event.c -> ksu_strncpy_from_user_nofault")
+        else:
+            print("[core 3] event.c already ok")
+    else:
+        print("[core 3] event.c not found, skip")
+
+
+# ============================================================================
+# 1. 钩子编辑表
+# ============================================================================
+EDITS = []          # (path, anchor, replacement, tag, expected_count)
+FAILED = []
+
+
+def rep(path, anchor, replacement, tag, count=1):
+    EDITS.append((path, anchor, replacement, tag, count))
+
+
+def ins(path, anchor, code, tag):
+    rep(path, anchor, anchor + code, tag)
+
+
+SUSFS_DEF_INC = ("#ifdef CONFIG_KSU_SUSFS\n"
+                 "#include <linux/susfs_def.h>\n"
+                 "#endif // #ifdef CONFIG_KSU_SUSFS\n")
+
+SUSPATH_EXTERN = ("#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n")
+
+
+# ---------------------------------------------------------------- fs/Makefile
+rep("fs/Makefile",
+    "obj-y :=\topen.o read_write.o file_table.o super.o \\\n",
+    "obj-y :=\topen.o read_write.o file_table.o super.o \\\n"
+    "obj-$(CONFIG_KSU_SUSFS) += susfs.o\n",
+    "makefile")
+
+
+# ---------------------------------------------------------------- fs/readdir.c
+rep("fs/readdir.c",
+    "#include <linux/compat.h>\n\n#include <linux/uaccess.h>\n",
+    "#include <linux/compat.h>\n\n" + SUSFS_DEF_INC + "\n#include <linux/uaccess.h>\n\n" + SUSPATH_EXTERN,
+    "readdir.includes")
+
+_fill_guard = """#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	inode = ilookup(buf->sb, ino);
+	if (!inode)
+		goto orig_flow;
+	if (susfs_is_inode_sus_path(inode)) {
+		iput(inode);
+		return 0;
+	}
+	iput(inode);
+orig_flow:
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+"""
+
+# 五个 callback 结构各加 sb
+for _head, _name in (
+    ("struct readdir_callback {\n\tstruct dir_context ctx;\n\tstruct old_linux_dirent __user * dirent;\n",
+     "readdir_cb"),
+    ("struct getdents_callback {\n\tstruct dir_context ctx;\n\tstruct linux_dirent __user * current_dir;\n",
+     "getdents_cb"),
+    ("struct getdents_callback64 {\n\tstruct dir_context ctx;\n\tstruct linux_dirent64 __user * current_dir;\n",
+     "getdents64_cb"),
+    ("struct compat_readdir_callback {\n\tstruct dir_context ctx;\n\tstruct compat_old_linux_dirent __user *dirent;\n",
+     "compat_readdir_cb"),
+    ("struct compat_getdents_callback {\n\tstruct dir_context ctx;\n\tstruct compat_linux_dirent __user *current_dir;\n",
+     "compat_getdents_cb"),
+):
+    rep("fs/readdir.c", _head,
+        _head + "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tstruct super_block *sb;\n#endif\n",
+        "readdir.sb(%s)" % _name)
+
+# fillonedir + compat_fillonedir：两处文本完全相同，一起替换（count=2）
+rep("fs/readdir.c",
+    "\tstruct old_linux_dirent __user * dirent;\n\tunsigned long d_ino;\n\n"
+    "\tif (buf->result)\n\t\treturn -EINVAL;\n\td_ino = ino;\n",
+    "\tstruct old_linux_dirent __user * dirent;\n\tunsigned long d_ino;\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tstruct inode *inode;\n#endif\n\n"
+    "\tif (buf->result)\n\t\treturn -EINVAL;\n\td_ino = ino;\n",
+    "readdir.fillonedir.decl")
+
+rep("fs/readdir.c",
+    "\tstruct compat_old_linux_dirent __user *dirent;\n\tcompat_ulong_t d_ino;\n\n",
+    "\tstruct compat_old_linux_dirent __user *dirent;\n\tcompat_ulong_t d_ino;\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tstruct inode *inode;\n#endif\n\n",
+    "readdir.compat_fillonedir.decl")
+
+rep("fs/readdir.c",
+    "\t\tbuf->result = -EOVERFLOW;\n\t\treturn -EOVERFLOW;\n\t}\n"
+    "\tbuf->result++;\n\tdirent = buf->dirent;\n",
+    "\t\tbuf->result = -EOVERFLOW;\n\t\treturn -EOVERFLOW;\n\t}\n"
+    + _fill_guard + "\tbuf->result++;\n\tdirent = buf->dirent;\n",
+    "readdir.fillonedir.guard", count=2)
+
+# filldir
+rep("fs/readdir.c",
+    "\t\tsizeof(long));\n\n\tbuf->error = verify_dirent_name(name, namlen);\n",
+    "\t\tsizeof(long));\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tstruct inode *inode;\n#endif\n\n"
+    + _fill_guard + "\tbuf->error = verify_dirent_name(name, namlen);\n",
+    "readdir.filldir.guard")
+
+# filldir64
+rep("fs/readdir.c",
+    "\t\tsizeof(u64));\n\n\tbuf->error = verify_dirent_name(name, namlen);\n",
+    "\t\tsizeof(u64));\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tstruct inode *inode;\n#endif\n\n"
+    + _fill_guard + "\tbuf->error = verify_dirent_name(name, namlen);\n",
+    "readdir.filldir64.guard")
+
+# compat_filldir
+rep("fs/readdir.c",
+    "\t\tnamlen + 2, sizeof(compat_long_t));\n\n\tbuf->error = -EINVAL;\t/* only used if we fail.. */\n",
+    "\t\tnamlen + 2, sizeof(compat_long_t));\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tstruct inode *inode;\n#endif\n\n"
+    + _fill_guard + "\tbuf->error = -EINVAL;\t/* only used if we fail.. */\n",
+    "readdir.compat_filldir.guard")
+
+# 五个 syscall 入口统一在 iterate_dir 前塞 sb（这行文本在 5 个函数里完全一致）
+rep("fs/readdir.c",
+    "\tif (!f.file)\n\t\treturn -EBADF;\n\n\terror = iterate_dir(f.file, &buf.ctx);\n",
+    "\tif (!f.file)\n\t\treturn -EBADF;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tbuf.sb = file_inode(f.file)->i_sb;\n#endif\n\n"
+    "\terror = iterate_dir(f.file, &buf.ctx);\n",
+    "readdir.sb.all", count=5)
+
+
+# ---------------------------------------------------------------- fs/namei.c
+rep("fs/namei.c",
+    "#include <linux/uaccess.h>\n#include <linux/build_bug.h>\n",
+    "#include <linux/uaccess.h>\n#include <linux/build_bug.h>\n"
+    "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
+    "extern struct filename *susfs_open_redirect_spoof_do_sys_openat(struct inode *inode);\n"
+    "extern int susfs_open_redirect_spoof_vfs_readlink(struct inode *inode, char __user *buffer, int buflen);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n",
+    "namei.includes")
+
+rep("fs/namei.c",
+    "\tconst struct inode *inode;\n\tconst struct inode *parent;\n\tkuid_t puid;\n",
+    "\tconst struct inode *inode;\n\tconst struct inode *parent;\n\tkuid_t puid;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\tif (nd->inode && susfs_is_inode_sus_path(nd->inode))\n\t\treturn -ENOENT;\n"
+    "#endif\n",
+    "namei.may_follow_link")
+
+rep("fs/namei.c",
+    "static int may_linkat(struct path *link)\n{\n\tstruct inode *inode = link->dentry->d_inode;\n",
+    "static int may_linkat(struct path *link)\n{\n\tstruct inode *inode = link->dentry->d_inode;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\tif (inode && susfs_is_inode_sus_path(inode))\n\t\treturn -ENOENT;\n"
+    "#endif\n",
+    "namei.may_linkat")
+
+rep("fs/namei.c",
+    "static int may_create_in_sticky(umode_t dir_mode, kuid_t dir_uid,\n"
+    "\t\t\t\tstruct inode * const inode)\n{\n",
+    "static int may_create_in_sticky(umode_t dir_mode, kuid_t dir_uid,\n"
+    "\t\t\t\tstruct inode * const inode)\n{\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\tif (susfs_is_inode_sus_path(inode))\n\t\treturn -ENOENT;\n"
+    "#endif\n\n",
+    "namei.may_create_in_sticky")
+
+# __lookup_hash
+rep("fs/namei.c",
+    "\told = dir->i_op->lookup(dir, dentry, flags);\n\tif (unlikely(old)) {\n"
+    "\t\tdput(dentry);\n\t\tdentry = old;\n\t}\n\treturn dentry;\n}\n",
+    "\told = dir->i_op->lookup(dir, dentry, flags);\n\tif (unlikely(old)) {\n"
+    "\t\tdput(dentry);\n\t\tdentry = old;\n\t}\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\tif (!IS_ERR(dentry) && dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+    "\t\tdput(dentry);\n\t\treturn ERR_PTR(-ENOENT);\n\t}\n"
+    "#endif\n"
+    "\treturn dentry;\n}\n",
+    "namei.__lookup_hash")
+
+# __lookup_slow
+rep("fs/namei.c",
+    "\t\tif (unlikely(old)) {\n\t\t\tdput(dentry);\n\t\t\tdentry = old;\n\t\t}\n"
+    "\t}\n\treturn dentry;\n}\n",
+    "\t\tif (unlikely(old)) {\n\t\t\tdput(dentry);\n\t\t\tdentry = old;\n\t\t}\n"
+    "\t}\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\tif (!IS_ERR(dentry) && dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+    "\t\tdput(dentry);\n\t\treturn ERR_PTR(-ENOENT);\n\t}\n"
+    "#endif\n"
+    "\treturn dentry;\n}\n",
+    "namei.__lookup_slow")
+
+# link_path_walk：走进 sus 子路径直接 ENOENT
+rep("fs/namei.c",
+    "\tfor(;;) {\n\t\tu64 hash_len;\n\t\tint type;\n\n\t\terr = may_lookup(nd);\n",
+    "\tfor(;;) {\n\t\tu64 hash_len;\n\t\tint type;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\t\tif (nd->path.dentry->d_inode && susfs_is_inode_sus_path(nd->path.dentry->d_inode))\n"
+    "\t\t\treturn -ENOENT;\n"
+    "#endif\n\n"
+    "\t\terr = may_lookup(nd);\n",
+    "namei.link_path_walk")
+
+# filename_lookup
+rep("fs/namei.c",
+    "\trestore_nameidata();\n\tputname(name);\n\treturn retval;\n}\n",
+    "\trestore_nameidata();\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\tif (!retval && path->dentry->d_inode && susfs_is_inode_sus_path(path->dentry->d_inode)) {\n"
+    "\t\tputname(name);\n\t\treturn -ENOENT;\n\t}\n"
+    "#endif\n"
+    "\tputname(name);\n\treturn retval;\n}\n",
+    "namei.filename_lookup")
+
+# may_delete
+rep("fs/namei.c",
+    "\tif (IS_APPEND(dir))\n\t\treturn -EPERM;\n\n"
+    "\tif (check_sticky(dir, inode) || IS_APPEND(inode) ||\n",
+    "\tif (IS_APPEND(dir))\n\t\treturn -EPERM;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\tif (susfs_is_inode_sus_path(inode))\n\t\treturn -ENOENT;\n"
+    "#endif\n\n"
+    "\tif (check_sticky(dir, inode) || IS_APPEND(inode) ||\n",
+    "namei.may_delete")
+
+# may_create
+rep("fs/namei.c",
+    "\tstruct user_namespace *s_user_ns;\n"
+    "\taudit_inode_child(dir, child, AUDIT_TYPE_CHILD_CREATE);\n\tif (child->d_inode)\n",
+    "\tstruct user_namespace *s_user_ns;\n"
+    "\taudit_inode_child(dir, child, AUDIT_TYPE_CHILD_CREATE);\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\tif (child->d_inode && susfs_is_inode_sus_path(child->d_inode)) {\n"
+    "\t\tint err = inode_permission2(mnt, dir, MAY_WRITE | MAY_EXEC);\n"
+    "\t\tif (err)\n\t\t\treturn err;\n\t\treturn -ENOENT;\n\t}\n"
+    "#endif\n"
+    "\tif (child->d_inode)\n",
+    "namei.may_create")
+
+# may_open
+rep("fs/namei.c",
+    "\tif (!inode)\n\t\treturn -ENOENT;\n\n\tswitch (inode->i_mode & S_IFMT) {\n",
+    "\tif (!inode)\n\t\treturn -ENOENT;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\tif (susfs_is_inode_sus_path(inode))\n\t\treturn -ENOENT;\n"
+    "#endif\n\n"
+    "\tswitch (inode->i_mode & S_IFMT) {\n",
+    "namei.may_open")
+
+# may_o_create
+rep("fs/namei.c",
+    "static int may_o_create(const struct path *dir, struct dentry *dentry, umode_t mode)\n{\n"
+    "\tstruct user_namespace *s_user_ns;\n",
+    "static int may_o_create(const struct path *dir, struct dentry *dentry, umode_t mode)\n{\n"
+    "\tstruct user_namespace *s_user_ns;\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\tif (dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+    "\t\tint err = inode_permission2(dir->mnt, dir->dentry->d_inode, MAY_WRITE | MAY_EXEC);\n"
+    "\t\tif (err)\n\t\t\treturn err;\n\t\treturn -ENOENT;\n\t}\n"
+    "#endif\n",
+    "namei.may_o_create")
+
+# lookup_open：命中 sus path 的 positive dentry 直接 ENOENT
+rep("fs/namei.c",
+    "\tif (dentry->d_inode) {\n\t\t/* Cached positive dentry: will open in f_op->open */\n"
+    "\t\tgoto out_no_open;\n\t}\n",
+    "\tif (dentry->d_inode) {\n\t\t/* Cached positive dentry: will open in f_op->open */\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+    "\t\tif (susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+    "\t\t\tdput(dentry);\n\t\t\treturn -ENOENT;\n\t\t}\n"
+    "#endif\n"
+    "\t\tgoto out_no_open;\n\t}\n",
+    "namei.lookup_open")
+
+# do_filp_open：OPEN_REDIRECT 打开后重定向（4.19 版，取自 v1.5.5 的落点）
+rep("fs/namei.c",
+    "struct file *do_filp_open(int dfd, struct filename *pathname,\n"
+    "\t\tconst struct open_flags *op)\n{\n"
+    "\tstruct nameidata nd;\n\tint flags = op->lookup_flags;\n\tstruct file *filp;\n\n"
+    "\tset_nameidata(&nd, dfd, pathname);\n"
+    "\tfilp = path_openat(&nd, op, flags | LOOKUP_RCU);\n"
+    "\tif (unlikely(filp == ERR_PTR(-ECHILD)))\n\t\tfilp = path_openat(&nd, op, flags);\n"
+    "\tif (unlikely(filp == ERR_PTR(-ESTALE)))\n\t\tfilp = path_openat(&nd, op, flags | LOOKUP_REVAL);\n"
+    "\trestore_nameidata();\n\treturn filp;\n}\n",
+    "struct file *do_filp_open(int dfd, struct filename *pathname,\n"
+    "\t\tconst struct open_flags *op)\n{\n"
+    "\tstruct nameidata nd;\n\tint flags = op->lookup_flags;\n\tstruct file *filp;\n"
+    "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n\tstruct filename *fake_pathname = NULL;\n#endif\n\n"
+    "\tset_nameidata(&nd, dfd, pathname);\n"
+    "\tfilp = path_openat(&nd, op, flags | LOOKUP_RCU);\n"
+    "\tif (unlikely(filp == ERR_PTR(-ECHILD)))\n\t\tfilp = path_openat(&nd, op, flags);\n"
+    "\tif (unlikely(filp == ERR_PTR(-ESTALE)))\n\t\tfilp = path_openat(&nd, op, flags | LOOKUP_REVAL);\n"
+    "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
+    "\tif (!IS_ERR(filp) && filp->f_inode &&\n"
+    "\t\t\tSUSFS_IS_INODE_OPEN_REDIRECT_WITHOUT_UID_CHECK(filp->f_inode)) {\n"
+    "\t\tfake_pathname = susfs_open_redirect_spoof_do_sys_openat(filp->f_inode);\n"
+    "\t\tif (fake_pathname && !IS_ERR(fake_pathname)) {\n"
+    "\t\t\trestore_nameidata();\n"
+    "\t\t\tfilp_close(filp, NULL);\n"
+    "\t\t\t/* pathname 由调用者 putname，这里不动 */\n"
+    "\t\t\tset_nameidata(&nd, dfd, fake_pathname);\n"
+    "\t\t\tfilp = path_openat(&nd, op, flags | LOOKUP_RCU);\n"
+    "\t\t\tif (unlikely(filp == ERR_PTR(-ECHILD)))\n"
+    "\t\t\t\tfilp = path_openat(&nd, op, flags);\n"
+    "\t\t\tif (unlikely(filp == ERR_PTR(-ESTALE)))\n"
+    "\t\t\t\tfilp = path_openat(&nd, op, flags | LOOKUP_REVAL);\n"
+    "\t\t\trestore_nameidata();\n"
+    "\t\t\tputname(fake_pathname);\n"
+    "\t\t\treturn filp;\n\t\t}\n\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
+    "\trestore_nameidata();\n\treturn filp;\n}\n",
+    "namei.do_filp_open")
+
+# vfs_readlink：两处
+rep("fs/namei.c",
+    "\tif (unlikely(!(inode->i_opflags & IOP_DEFAULT_READLINK))) {\n"
+    "\t\tif (unlikely(inode->i_op->readlink))\n"
+    "\t\t\treturn inode->i_op->readlink(dentry, buffer, buflen);\n",
+    "\tif (unlikely(!(inode->i_opflags & IOP_DEFAULT_READLINK))) {\n"
+    "\t\tif (unlikely(inode->i_op->readlink))\n"
+    "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
+    "\t\t{\n"
+    "\t\t\tif (SUSFS_IS_INODE_OPEN_REDIRECT(inode)) {\n"
+    "\t\t\t\tres = susfs_open_redirect_spoof_vfs_readlink(inode, buffer, buflen);\n"
+    "\t\t\t\tif (!res)\n\t\t\t\t\treturn res;\n\t\t\t}\n"
+    "\t\t\treturn inode->i_op->readlink(dentry, buffer, buflen);\n"
+    "\t\t}\n"
+    "#else\n"
+    "\t\t\treturn inode->i_op->readlink(dentry, buffer, buflen);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n",
+    "namei.vfs_readlink1")
+
+rep("fs/namei.c",
+    "\t\tif (IS_ERR(link))\n\t\t\treturn PTR_ERR(link);\n\t}\n"
+    "\tres = readlink_copy(buffer, buflen, link);\n",
+    "\t\tif (IS_ERR(link))\n\t\t\treturn PTR_ERR(link);\n\t}\n"
+    "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
+    "\tif (SUSFS_IS_INODE_OPEN_REDIRECT(inode)) {\n"
+    "\t\tres = susfs_open_redirect_spoof_vfs_readlink(inode, buffer, buflen);\n"
+    "\t\tif (!res) {\n\t\t\tdo_delayed_call(&done);\n\t\t\treturn res;\n\t\t}\n\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
+    "\tres = readlink_copy(buffer, buflen, link);\n",
+    "namei.vfs_readlink2")
+
+
+# ---------------------------------------------------------------- fs/namespace.c
+rep("fs/namespace.c",
+    "/* Maximum number of mounts in a mount namespace */\n"
+    "unsigned int sysctl_mount_max __read_mostly = 100000;\n",
+    SUSFS_DEF_INC + "\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "extern bool susfs_is_current_ksu_domain(void);\n"
+    "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n\n"
+    "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n"
+    "/* Maximum number of mounts in a mount namespace */\n"
+    "unsigned int sysctl_mount_max __read_mostly = 100000;\n",
+    "ns.includes")
+
+rep("fs/namespace.c",
+    "static void mnt_free_id(struct mount *mnt)\n{\n\tida_free(&mnt_id_ida, mnt->mnt_id);\n}\n",
+    "static void mnt_free_id(struct mount *mnt)\n{\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tif (unlikely(mnt->mnt.mnt_flags & VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT))\n"
+    "\t\treturn;\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tida_free(&mnt_id_ida, mnt->mnt_id);\n}\n",
+    "ns.mnt_free_id")
+
+rep("fs/namespace.c",
+    "static int mnt_alloc_group_id(struct mount *mnt)\n{\n"
+    "\tint res = ida_alloc_min(&mnt_group_ida, 1, GFP_KERNEL);\n",
+    "static int mnt_alloc_group_id(struct mount *mnt)\n{\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tint res;\n\n"
+    "\t/* ksu 起的分组 id 从 DEFAULT_KSU_MNT_GROUP_ID 起算，复用同一个 ida */\n"
+    "\tif (susfs_is_current_ksu_domain()) {\n"
+    "\t\tres = ida_alloc_min(&mnt_group_ida, DEFAULT_KSU_MNT_GROUP_ID, GFP_KERNEL);\n"
+    "\t\tgoto bypass_orig_flow;\n\t}\n\n"
+    "\tres = ida_alloc_min(&mnt_group_ida, 1, GFP_KERNEL);\n"
+    "bypass_orig_flow:\n"
+    "#else\n"
+    "\tint res = ida_alloc_min(&mnt_group_ida, 1, GFP_KERNEL);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+    "ns.mnt_alloc_group_id")
+
+# 两个 alloc_vfsmnt 副本（照抄 4.19 原函数体，只改 mnt_id 分配方式）
+_sus_alloc = r'''#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+/*
+ * alloc_vfsmnt() 的副本：给 ksu 进程 unshare 出来的 mount 直接沿用旧 mnt_id，
+ * 不走 ida，靠 VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT 标记来识别（mnt_free_id 里用）。
+ */
+static struct mount *susfs_alloc_unshare_ksu_vfsmnt(const char *name, int old_mnt_id)
+{
+	struct mount *mnt = kmem_cache_zalloc(mnt_cache, GFP_KERNEL);
+
+	if (mnt) {
+		mnt->mnt_id = old_mnt_id;
+
+		if (name) {
+			mnt->mnt_devname = kstrdup_const(name, GFP_KERNEL);
+			if (!mnt->mnt_devname)
+				goto out_free_cache;
+		}
+
+#ifdef CONFIG_SMP
+		mnt->mnt_pcp = alloc_percpu(struct mnt_pcp);
+		if (!mnt->mnt_pcp)
+			goto out_free_devname;
+
+		this_cpu_add(mnt->mnt_pcp->mnt_count, 1);
+#else
+		mnt->mnt_count = 1;
+		mnt->mnt_writers = 0;
+#endif
+		mnt->mnt.data = NULL;
+
+		INIT_HLIST_NODE(&mnt->mnt_hash);
+		INIT_LIST_HEAD(&mnt->mnt_child);
+		INIT_LIST_HEAD(&mnt->mnt_mounts);
+		INIT_LIST_HEAD(&mnt->mnt_list);
+		INIT_LIST_HEAD(&mnt->mnt_expire);
+		INIT_LIST_HEAD(&mnt->mnt_share);
+		INIT_LIST_HEAD(&mnt->mnt_slave_list);
+		INIT_LIST_HEAD(&mnt->mnt_slave);
+		INIT_HLIST_NODE(&mnt->mnt_mp_list);
+		INIT_LIST_HEAD(&mnt->mnt_umounting);
+		init_fs_pin(&mnt->mnt_umount, drop_mountpoint);
+	}
+	return mnt;
+
+#ifdef CONFIG_SMP
+out_free_devname:
+	kfree_const(mnt->mnt_devname);
+#endif
+out_free_cache:
+	kmem_cache_free(mnt_cache, mnt);
+	return NULL;
+}
+
+/*
+ * alloc_vfsmnt() 的副本：给 ksu 进程新建/单克隆的 mount 分配假 mnt_id
+ * （从 DEFAULT_KSU_MNT_ID 起算），这样 /proc/*/mountinfo 里一眼能筛出来。
+ */
+static struct mount *susfs_alloc_non_unshare_ksu_vfsmnt(const char *name)
+{
+	struct mount *mnt = kmem_cache_zalloc(mnt_cache, GFP_KERNEL);
+	int res;
+
+	if (mnt) {
+		res = ida_alloc_min(&mnt_id_ida, DEFAULT_KSU_MNT_ID, GFP_KERNEL);
+		if (res < 0)
+			goto out_free_cache;
+		mnt->mnt_id = res;
+
+		if (name) {
+			mnt->mnt_devname = kstrdup_const(name, GFP_KERNEL);
+			if (!mnt->mnt_devname)
+				goto out_free_id;
+		}
+
+#ifdef CONFIG_SMP
+		mnt->mnt_pcp = alloc_percpu(struct mnt_pcp);
+		if (!mnt->mnt_pcp)
+			goto out_free_devname;
+
+		this_cpu_add(mnt->mnt_pcp->mnt_count, 1);
+#else
+		mnt->mnt_count = 1;
+		mnt->mnt_writers = 0;
+#endif
+		mnt->mnt.data = NULL;
+
+		INIT_HLIST_NODE(&mnt->mnt_hash);
+		INIT_LIST_HEAD(&mnt->mnt_child);
+		INIT_LIST_HEAD(&mnt->mnt_mounts);
+		INIT_LIST_HEAD(&mnt->mnt_list);
+		INIT_LIST_HEAD(&mnt->mnt_expire);
+		INIT_LIST_HEAD(&mnt->mnt_share);
+		INIT_LIST_HEAD(&mnt->mnt_slave_list);
+		INIT_LIST_HEAD(&mnt->mnt_slave);
+		INIT_HLIST_NODE(&mnt->mnt_mp_list);
+		INIT_LIST_HEAD(&mnt->mnt_umounting);
+		init_fs_pin(&mnt->mnt_umount, drop_mountpoint);
+	}
+	return mnt;
+
+#ifdef CONFIG_SMP
+out_free_devname:
+	kfree_const(mnt->mnt_devname);
+#endif
+out_free_id:
+	mnt_free_id(mnt);
+out_free_cache:
+	kmem_cache_free(mnt_cache, mnt);
+	return NULL;
+}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+
+'''
+
+rep("fs/namespace.c",
+    "static struct mount *alloc_vfsmnt(const char *name)\n{",
+    _sus_alloc + "static struct mount *alloc_vfsmnt(const char *name)\n{",
+    "ns.sus_alloc")
+
+# vfs_kern_mount（4.19 没有 vfs_create_mount）
+rep("fs/namespace.c",
+    "\tmnt = alloc_vfsmnt(name);\n\tif (!mnt)\n\t\treturn ERR_PTR(-ENOMEM);\n",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\t/* 只在 /sdcard/Android 还不可见时检查 ksu 域；可见后不再额外开销 */\n"
+    "\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted) &&\n"
+    "\t\t\tsusfs_is_current_ksu_domain()) {\n"
+    "\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(name);\n"
+    "\t\tgoto bypass_orig_flow;\n\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tmnt = alloc_vfsmnt(name);\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\nbypass_orig_flow:\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tif (!mnt)\n\t\treturn ERR_PTR(-ENOMEM);\n",
+    "ns.vfs_kern_mount")
+
+# clone_mnt
+rep("fs/namespace.c",
+    "\tstruct super_block *sb = old->mnt.mnt_sb;\n\tstruct mount *mnt;\n\tint err;\n\n"
+    "\tmnt = alloc_vfsmnt(old->mnt_devname);\n\tif (!mnt)\n\t\treturn ERR_PTR(-ENOMEM);\n",
+    "\tstruct super_block *sb = old->mnt.mnt_sb;\n\tstruct mount *mnt;\n\tint err;\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\tbool is_mnt_ksu_unshared = false;\n#endif\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted) &&\n"
+    "\t\t\tsusfs_is_current_ksu_domain()) {\n"
+    "\t\tif (flag & CL_COPY_MNT_NS) {\n"
+    "\t\t\tmnt = susfs_alloc_unshare_ksu_vfsmnt(old->mnt_devname, old->mnt_id);\n"
+    "\t\t\tis_mnt_ksu_unshared = true;\n"
+    "\t\t\tgoto bypass_orig_flow;\n\t\t}\n"
+    "\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(old->mnt_devname);\n"
+    "\t\tgoto bypass_orig_flow;\n\t}\n"
+    "\tif (old->mnt_id >= DEFAULT_KSU_MNT_ID) {\n"
+    "\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(old->mnt_devname);\n"
+    "\t\tgoto bypass_orig_flow;\n\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tmnt = alloc_vfsmnt(old->mnt_devname);\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\nbypass_orig_flow:\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tif (!mnt)\n\t\treturn ERR_PTR(-ENOMEM);\n",
+    "ns.clone_mnt")
+
+rep("fs/namespace.c",
+    "\tmnt->mnt.mnt_flags &= ~(MNT_WRITE_HOLD|MNT_MARKED|MNT_INTERNAL);\n",
+    "\tmnt->mnt.mnt_flags &= ~(MNT_WRITE_HOLD|MNT_MARKED|MNT_INTERNAL);\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tif (unlikely(is_mnt_ksu_unshared))\n"
+    "\t\tmnt->mnt.mnt_flags |= VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+    "ns.clone_mnt_flag")
+
+# __lookup_mnt：umounted 进程只认非 sus mount
+rep("fs/namespace.c",
+    "struct mount *__lookup_mnt(struct vfsmount *mnt, struct dentry *dentry)\n{\n"
+    "\tstruct hlist_head *head = m_hash(mnt, dentry);\n\tstruct mount *p;\n\n",
+    "struct mount *__lookup_mnt(struct vfsmount *mnt, struct dentry *dentry)\n{\n"
+    "\tstruct hlist_head *head = m_hash(mnt, dentry);\n\tstruct mount *p;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tif (susfs_is_current_proc_umounted()) {\n"
+    "\t\thlist_for_each_entry_rcu(p, head, mnt_hash)\n"
+    "\t\t\tif (p->mnt_id < DEFAULT_KSU_MNT_ID &&\n"
+    "\t\t\t    &p->mnt_parent->mnt == mnt && p->mnt_mountpoint == dentry)\n"
+    "\t\t\t\treturn p;\n"
+    "\t\treturn NULL;\n\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n",
+    "ns.__lookup_mnt")
+
+# copy_mnt_ns：标记这是 copy_tree 出来的
+rep("fs/namespace.c",
+    "\tcopy_flags = CL_COPY_UNBINDABLE | CL_EXPIRE;\n"
+    "\tif (user_ns != ns->user_ns)\n\t\tcopy_flags |= CL_SHARED_TO_SLAVE | CL_UNPRIVILEGED;\n",
+    "\tcopy_flags = CL_COPY_UNBINDABLE | CL_EXPIRE;\n"
+    "\tif (user_ns != ns->user_ns)\n\t\tcopy_flags |= CL_SHARED_TO_SLAVE | CL_UNPRIVILEGED;\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tcopy_flags |= CL_COPY_MNT_NS;\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+    "ns.copy_mnt_ns")
+
+_sus_ns_tail = r'''
+#ifdef CONFIG_KSU_SUSFS
+/*
+ * 从一个 mount 往上爬到第一个非 sus 的 mount，返回它的 mnt_id。
+ * mount hash 锁保护父链，避免 rename/umount 竞争。
+ */
+int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt)
+{
+	struct mount *mnt = orig_mnt;
+	int mnt_id;
+
+	if (mnt->mnt_id < DEFAULT_KSU_MNT_ID)
+		return mnt->mnt_id;
+
+	lock_mount_hash();
+	for (; mnt && mnt->mnt_parent && mnt != mnt->mnt_parent &&
+	       mnt->mnt_id >= DEFAULT_KSU_MNT_ID; mnt = mnt->mnt_parent)
+		;
+	mnt_id = mnt->mnt_id;
+	unlock_mount_hash();
+	return mnt_id;
+}
+
+/*
+ * 同上，但返回带引用的 vfsmount（&mnt->mnt 与 mnt_root 各 +1），调用者负责 dput/mntput。
+ */
+struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt)
+{
+	struct mount *mnt = real_mount(vfsmnt);
+
+	if (mnt->mnt_id < DEFAULT_KSU_MNT_ID) {
+		mntget(&mnt->mnt);
+		dget(mnt->mnt.mnt_root);
+		return &mnt->mnt;
+	}
+
+	lock_mount_hash();
+	for (; mnt && mnt->mnt_parent && mnt != mnt->mnt_parent &&
+	       mnt->mnt_id >= DEFAULT_KSU_MNT_ID; mnt = mnt->mnt_parent)
+		;
+	mntget(&mnt->mnt);
+	if (!mnt->mnt.mnt_root || IS_ERR(mnt->mnt.mnt_root)) {
+		mntput(&mnt->mnt);
+		unlock_mount_hash();
+		return vfsmnt;
+	}
+	dget(mnt->mnt.mnt_root);
+	unlock_mount_hash();
+	return &mnt->mnt;
+}
+#endif // #ifdef CONFIG_KSU_SUSFS
+'''
+
+
+# ---------------------------------------------------------------- fs/proc_namespace.c
+rep("fs/proc_namespace.c",
+    "#include <linux/sched/task.h>\n\n#include \"proc/internal.h\"",
+    "#include <linux/sched/task.h>\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n#include <linux/susfs_def.h>\n"
+    "extern struct static_key_false susfs_is_hide_sus_mnts_for_non_su_procs_enabled;\n"
+    "extern bool susfs_is_current_ksu_domain(void);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n#include \"proc/internal.h\"",
+    "procns.includes")
+
+_procns_skip = ("#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                "\tif (r->mnt_id >= DEFAULT_KSU_MNT_ID &&\n"
+                "\t\t\tstatic_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled) &&\n"
+                "\t\t\tlikely(!susfs_is_current_ksu_domain()))\n"
+                "\t\treturn 0;\n"
+                "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n")
+
+rep("fs/proc_namespace.c",
+    "\tstruct super_block *sb = mnt_path.dentry->d_sb;\n\tint err;\n\n"
+    "\tif (sb->s_op->show_devname) {\n\t\terr = sb->s_op->show_devname(m, mnt_path.dentry);\n",
+    "\tstruct super_block *sb = mnt_path.dentry->d_sb;\n\tint err;\n\n"
+    + _procns_skip +
+    "\tif (sb->s_op->show_devname) {\n\t\terr = sb->s_op->show_devname(m, mnt_path.dentry);\n",
+    "procns.show_vfsmnt")
+
+rep("fs/proc_namespace.c",
+    "\tstruct super_block *sb = mnt_path.dentry->d_sb;\n\tint err;\n\n"
+    "\t/* device */\n\tif (sb->s_op->show_devname) {\n",
+    "\tstruct super_block *sb = mnt_path.dentry->d_sb;\n\tint err;\n\n"
+    + _procns_skip +
+    "\t/* device */\n\tif (sb->s_op->show_devname) {\n",
+    "procns.show_mountinfo_or_vfsstat")
+
+
+# ---------------------------------------------------------------- fs/proc/fd.c
+rep("fs/proc/fd.c",
+    "#include <linux/proc_fs.h>\n\n#include \"../mount.h\"",
+    "#include <linux/proc_fs.h>\n"
+    "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n#include \"../mount.h\"",
+    "procfd.includes")
+
+rep("fs/proc/fd.c",
+    "\tseq_printf(m, \"pos:\\t%lli\\nflags:\\t0%o\\nmnt_id:\\t%i\\n\",\n"
+    "\t\t   (long long)file->f_pos, f_flags,\n"
+    "\t\t   real_mount(file->f_path.mnt)->mnt_id);\n",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\t{\n"
+    "\t\tstruct mount *mnt = real_mount(file->f_path.mnt);\n\n"
+    "\t\tif (likely(susfs_is_current_proc_umounted()) && mnt->mnt_id >= DEFAULT_KSU_MNT_ID) {\n"
+    "\t\t\tseq_printf(m, \"pos:\\t%lli\\nflags:\\t0%o\\nmnt_id:\\t%i\\n\",\n"
+    "\t\t\t\t   (long long)file->f_pos, f_flags,\n"
+    "\t\t\t\t   susfs_get_non_sus_mnt_id_from_mnt(mnt));\n"
+    "\t\t\tgoto bypass_orig_flow;\n\t\t}\n\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tseq_printf(m, \"pos:\\t%lli\\nflags:\\t0%o\\nmnt_id:\\t%i\\n\",\n"
+    "\t\t   (long long)file->f_pos, f_flags,\n"
+    "\t\t   real_mount(file->f_path.mnt)->mnt_id);\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\nbypass_orig_flow:\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+    "procfd.seq_show")
+
+
+# ---------------------------------------------------------------- fs/proc/task_mmu.c
+rep("fs/proc/task_mmu.c",
+    "#include <linux/mm_inline.h>\n",
+    "#include <linux/mm_inline.h>\n"
+    "#if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP)\n"
+    "#include <linux/susfs_def.h>\n"
+    "#endif\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "extern void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode, dev_t *out_dev, unsigned long *out_ino);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n",
+    "mmu.includes")
+
+rep("fs/proc/task_mmu.c",
+    "\tif (file) {\n\t\tstruct inode *inode = file_inode(vma->vm_file);\n"
+    "\t\tdev = inode->i_sb->s_dev;\n\t\tino = inode->i_ino;\n"
+    "\t\tpgoff = ((loff_t)vma->vm_pgoff) << PAGE_SHIFT;\n\t}\n",
+    "\tif (file) {\n\t\tstruct inode *inode = file_inode(vma->vm_file);\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\t\tif (SUSFS_IS_INODE_SUS_MAP(inode))\n\t\t\treturn;\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\t\tdev = inode->i_sb->s_dev;\n\t\tino = inode->i_ino;\n"
+    "\t\tpgoff = ((loff_t)vma->vm_pgoff) << PAGE_SHIFT;\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "\t\tsusfs_sus_kstat_spoof_show_map_vma(inode, &dev, &ino);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n\t}\n",
+    "mmu.show_map_vma")
+
+rep("fs/proc/task_mmu.c",
+    "\tstruct vm_area_struct *vma = v;\n\tstruct mem_size_stats mss;\n\n"
+    "\tmemset(&mss, 0, sizeof(mss));\n\n\tsmap_gather_stats(vma, &mss);\n",
+    "\tstruct vm_area_struct *vma = v;\n\tstruct mem_size_stats mss;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+    "\t\treturn 0;\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\n"
+    "\tmemset(&mss, 0, sizeof(mss));\n\n\tsmap_gather_stats(vma, &mss);\n",
+    "mmu.show_smap")
+
+rep("fs/proc/task_mmu.c",
+    "\tfor (vma = priv->mm->mmap; vma; vma = vma->vm_next) {\n"
+    "\t\tsmap_gather_stats(vma, &mss);\n\t\tlast_vma_end = vma->vm_end;\n\t}\n",
+    "\tfor (vma = priv->mm->mmap; vma; vma = vma->vm_next) {\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+    "\t\t\tcontinue;\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\t\tsmap_gather_stats(vma, &mss);\n\t\tlast_vma_end = vma->vm_end;\n\t}\n",
+    "mmu.smaps_rollup")
+
+rep("fs/proc/task_mmu.c",
+    "\t\tret = down_read_killable(&mm->mmap_sem);\n"
+    "\t\tif (ret)\n\t\t\tgoto out_free;\n"
+    "\t\tret = walk_page_range(start_vaddr, end, &pagemap_walk);\n"
+    "\t\tup_read(&mm->mmap_sem);\n",
+    "\t\tret = down_read_killable(&mm->mmap_sem);\n"
+    "\t\tif (ret)\n\t\t\tgoto out_free;\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\t\t{\n"
+    "\t\t\tstruct vm_area_struct *vma = find_vma(mm, start_vaddr);\n"
+    "\t\t\tif (vma && vma->vm_file &&\n"
+    "\t\t\t    SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+    "\t\t\t\tgoto bypass_orig_flow;\n\t\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\t\tret = walk_page_range(start_vaddr, end, &pagemap_walk);\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nbypass_orig_flow:\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\t\tup_read(&mm->mmap_sem);\n",
+    "mmu.pagemap_read")
+
+
+# ---------------------------------------------------------------- fs/proc/base.c
+rep("fs/proc/base.c",
+    "#include <linux/cpufreq_times.h>\n#include <trace/events/oom.h>\n",
+    "#include <linux/cpufreq_times.h>\n"
+    "#if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
+    "#include <linux/susfs_def.h>\n"
+    "#endif\n"
+    "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
+    "extern int susfs_open_redirect_spoof_do_proc_readlink(struct inode *inode, char *tmp_buf, int buflen);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
+    "#include <trace/events/oom.h>\n",
+    "procbases.includes")
+
+rep("fs/proc/base.c",
+    "\tif (!tmp)\n\t\treturn -ENOMEM;\n\n\tpathname = d_path(path, tmp, PAGE_SIZE);\n",
+    "\tif (!tmp)\n\t\treturn -ENOMEM;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
+    "\tif (SUSFS_IS_INODE_OPEN_REDIRECT(path->dentry->d_inode)) {\n"
+    "\t\tif (!susfs_open_redirect_spoof_do_proc_readlink(path->dentry->d_inode, tmp, buflen)) {\n"
+    "\t\t\tlen = strlen(tmp);\n"
+    "\t\t\tif (copy_to_user(buffer, tmp, len))\n"
+    "\t\t\t\tlen = -EFAULT;\n"
+    "\t\t\tgoto out;\n\t\t}\n\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n\n"
+    "\tpathname = d_path(path, tmp, PAGE_SIZE);\n",
+    "procbases.do_proc_readlink")
+
+rep("fs/proc/base.c",
+    "\t\t\tif (!vma->vm_file)\n\t\t\t\tcontinue;\n\t\t\tif (++pos <= ctx->pos)\n\t\t\t\tcontinue;\n",
+    "\t\t\tif (!vma->vm_file)\n\t\t\t\tcontinue;\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\t\t\tif (SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+    "\t\t\t\tcontinue;\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\t\t\tif (++pos <= ctx->pos)\n\t\t\t\tcontinue;\n",
+    "procbases.map_files")
+
+
+# ---------------------------------------------------------------- fs/proc/cmdline.c
+rep("fs/proc/cmdline.c",
+    "static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n"
+    "\tseq_puts(m, saved_command_line);\n",
+    "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+    "extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;\n"
+    "extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n"
+    "#endif\n\n"
+    "static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n"
+    "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+    "\tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {\n"
+    "\t\tsusfs_spoof_cmdline_or_bootconfig(m);\n"
+    "\t\tseq_putc(m, '\\n');\n"
+    "\t\treturn 0;\n\t}\n"
+    "#endif\n\n"
+    "\tseq_puts(m, saved_command_line);\n",
+    "cmdline")
+
+
+# ---------------------------------------------------------------- fs/stat.c
+rep("fs/stat.c",
+    "#include <linux/compat.h>\n\n#include <linux/uaccess.h>\n#include <asm/unistd.h>\n",
+    "#include <linux/compat.h>\n"
+    "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n\n"
+    "#include <linux/uaccess.h>\n#include <asm/unistd.h>\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern struct static_key_true ksu_is_init_rc_hook_enabled;\n"
+    "extern void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr);\n"
+    "extern bool ksu_su_compat_enabled;\n"
+    "extern bool __ksu_is_allow_uid_for_current(uid_t uid);\n"
+    "extern int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);\n"
+    "extern void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode, struct kstat *stat, u32 result_mask);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n",
+    "stat.includes")
+
+rep("fs/stat.c",
+    "\trequest_mask &= STATX_ALL;\n\tquery_flags &= KSTAT_QUERY_FLAGS;\n"
+    "\tif (inode->i_op->getattr)\n"
+    "\t\treturn inode->i_op->getattr(path, stat, request_mask,\n"
+    "\t\t\t\t\t    query_flags);\n\n"
+    "\tgeneric_fillattr(inode, stat);\n\treturn 0;\n}\n",
+    "\trequest_mask &= STATX_ALL;\n\tquery_flags &= KSTAT_QUERY_FLAGS;\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "\tif (susfs_is_current_app_uid()) {\n"
+    "\t\tbool is_fuse = false;\n"
+    "\t\tif (susfs_is_inode_sus_kstat(inode, &is_fuse))\n"
+    "\t\t\tstat->result_mask |= is_fuse ? STATX_SUS_KSTAT_FUSE : STATX_SUS_KSTAT;\n"
+    "\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "\tif (inode->i_op->getattr)\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "\t{\n"
+    "\t\tint err = inode->i_op->getattr(path, stat, request_mask, query_flags);\n\n"
+    "\t\tif (!err) {\n"
+    "\t\t\tif (stat->result_mask & STATX_SUS_KSTAT) {\n"
+    "\t\t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT);\n"
+    "\t\t\t\treturn err;\n\t\t\t}\n"
+    "\t\t\tif (stat->result_mask & STATX_SUS_KSTAT_FUSE) {\n"
+    "\t\t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT_FUSE);\n"
+    "\t\t\t\treturn err;\n\t\t\t}\n\t\t}\n\t\treturn err;\n\t}\n"
+    "\tif (stat->result_mask & STATX_SUS_KSTAT) {\n"
+    "\t\tgeneric_fillattr(inode, stat);\n"
+    "\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT);\n"
+    "\t\treturn 0;\n\t}\n"
+    "\tif (stat->result_mask & STATX_SUS_KSTAT_FUSE) {\n"
+    "\t\tgeneric_fillattr(inode, stat);\n"
+    "\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT_FUSE);\n"
+    "\t\treturn 0;\n\t}\n"
+    "#else\n"
+    "\t\treturn inode->i_op->getattr(path, stat, request_mask,\n"
+    "\t\t\t\t\t    query_flags);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n\n"
+    "\tgeneric_fillattr(inode, stat);\n\treturn 0;\n}\n",
+    "stat.vfs_getattr_nosec")
+
+rep("fs/stat.c",
+    "\t\terror = vfs_getattr(&f.file->f_path, stat,\n"
+    "\t\t\t\t    request_mask, query_flags);\n\t\tfdput(f);\n",
+    "\t\terror = vfs_getattr(&f.file->f_path, stat,\n"
+    "\t\t\t\t    request_mask, query_flags);\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\t\tif (!error && static_branch_unlikely(&ksu_is_init_rc_hook_enabled))\n"
+    "\t\t\tksu_handle_vfs_fstat(fd, &stat->size);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+    "\t\tfdput(f);\n",
+    "stat.vfs_statx_fd")
+
+rep("fs/stat.c",
+    "int vfs_statx(int dfd, const char __user *filename, int flags,\n"
+    "\t      struct kstat *stat, u32 request_mask)\n{\n"
+    "\tstruct path path;\n\tint error = -EINVAL;\n"
+    "\tunsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;\n",
+    "int vfs_statx(int dfd, const char __user *filename, int flags,\n"
+    "\t      struct kstat *stat, u32 request_mask)\n{\n"
+    "\tstruct path path;\n\tint error = -EINVAL;\n"
+    "\tunsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;\n"
+    "#ifdef CONFIG_KSU_SUSFS\n\tstruct filename *fname;\n#endif\n",
+    "stat.vfs_statx_head")
+
+rep("fs/stat.c",
+    "retry:\n\terror = user_path_at(dfd, filename, lookup_flags, &path);\n\tif (error)\n\t\tgoto out;\n\n"
+    "\terror = vfs_getattr(&path, stat, request_mask, flags);\n"
+    "\tpath_put(&path);\n",
+    "retry:\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tfname = getname_flags(filename, lookup_flags, NULL);\n"
+    "\tif (IS_ERR(fname)) {\n\t\terror = PTR_ERR(fname);\n\t\tgoto out;\n\t}\n\n"
+    "\tif (!susfs_is_current_proc_no_su() && ksu_su_compat_enabled &&\n"
+    "\t\t\tunlikely(__ksu_is_allow_uid_for_current(current_uid().val)))\n"
+    "\t\tksu_handle_stat(&dfd, &fname, &flags);\n\n"
+    "\t/* filename_lookup() 内部会 putname(fname)，这里不要再 put */\n"
+    "\terror = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
+    "#else\n"
+    "\terror = user_path_at(dfd, filename, lookup_flags, &path);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (error)\n\t\tgoto out;\n\n"
+    "\terror = vfs_getattr(&path, stat, request_mask, flags);\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "\tif (stat->result_mask & (STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT))\n"
+    "\t\tstat->result_mask &= ~(STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "\tpath_put(&path);\n",
+    "stat.vfs_statx_body")
+
+
+# ---------------------------------------------------------------- fs/statfs.c
+rep("fs/statfs.c",
+    "#include <linux/compat.h>\n#include \"internal.h\"\n",
+    "#include <linux/compat.h>\n"
+    "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);\n"
+    "extern int susfs_sus_kstat_spoof_vfs_statfs(struct inode *inode, struct kstatfs *buf, bool *is_fuse);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "extern struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt);\n"
+    "#endif\n"
+    "#include \"internal.h\"\n",
+    "statfs.includes")
+
+rep("fs/statfs.c",
+    "int vfs_statfs(const struct path *path, struct kstatfs *buf)\n{\n\tint error;\n\n"
+    "\terror = statfs_by_dentry(path->dentry, buf);\n"
+    "\tif (!error)\n\t\tbuf->f_flags = calculate_f_flags(path->mnt);\n\treturn error;\n}\n",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "int statfs_by_dentry_wrapper(struct dentry *dentry, struct kstatfs *buf)\n{\n"
+    "\treturn statfs_by_dentry(dentry, buf);\n}\n\n"
+    "int calculate_f_flags_wrapper(struct vfsmount *mnt)\n{\n"
+    "\treturn calculate_f_flags(mnt);\n}\n\n"
+    "static int susfs_statfs_by_dentry(struct dentry *dentry, struct vfsmount *mnt,\n"
+    "\t\t\t\t  struct kstatfs *buf, bool *is_fuse)\n{\n"
+    "\tint retval;\n\n"
+    "\tif (!dentry->d_sb->s_op->statfs)\n\t\treturn -ENOSYS;\n\n"
+    "\tmemset(buf, 0, sizeof(*buf));\n"
+    "\tretval = security_sb_statfs(dentry);\n"
+    "\tif (retval)\n\t\treturn retval;\n"
+    "\tif (!susfs_sus_kstat_spoof_vfs_statfs(d_backing_inode(dentry), buf, is_fuse)) {\n"
+    "\t\tif (buf->f_frsize == 0)\n\t\t\tbuf->f_frsize = buf->f_bsize;\n"
+    "\t\treturn retval;\n\t}\n"
+    "\tretval = dentry->d_sb->s_op->statfs(dentry, buf);\n"
+    "\tif (retval == 0) {\n"
+    "\t\tbuf->f_flags = calculate_f_flags(mnt);\n"
+    "\t\tif (buf->f_frsize == 0)\n\t\t\tbuf->f_frsize = buf->f_bsize;\n\t}\n"
+    "\treturn retval;\n}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n\n"
+    "int vfs_statfs(const struct path *path, struct kstatfs *buf)\n{\n\tint error;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "\tif (susfs_is_current_app_uid()) {\n"
+    "\t\tstruct inode *inode = d_backing_inode(path->dentry);\n"
+    "\t\tbool is_fuse = false;\n\n"
+    "\t\tif (susfs_is_inode_sus_kstat(inode, &is_fuse))\n"
+    "\t\t\treturn susfs_statfs_by_dentry(path->dentry, path->mnt, buf, &is_fuse);\n"
+    "\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\tif (likely(susfs_is_current_proc_umounted())) {\n"
+    "\t\tstruct vfsmount *no_sus_vfsmnt;\n\n"
+    "\t\tno_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path->mnt);\n"
+    "\t\tif (path->mnt == no_sus_vfsmnt) {\n"
+    "\t\t\tdput(no_sus_vfsmnt->mnt_root);\n"
+    "\t\t\tmntput(no_sus_vfsmnt);\n"
+    "\t\t\terror = statfs_by_dentry(path->dentry, buf);\n"
+    "\t\t\tif (!error)\n\t\t\t\tbuf->f_flags = calculate_f_flags(path->mnt);\n"
+    "\t\t\treturn error;\n\t\t}\n"
+    "\t\terror = statfs_by_dentry(no_sus_vfsmnt->mnt_root, buf);\n"
+    "\t\tif (!error)\n\t\t\tbuf->f_flags = calculate_f_flags(no_sus_vfsmnt);\n"
+    "\t\tdput(no_sus_vfsmnt->mnt_root);\n"
+    "\t\tmntput(no_sus_vfsmnt);\n"
+    "\t\treturn error;\n\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n"
+    "\terror = statfs_by_dentry(path->dentry, buf);\n"
+    "\tif (!error)\n\t\tbuf->f_flags = calculate_f_flags(path->mnt);\n\treturn error;\n}\n",
+    "statfs.vfs_statfs")
+
+
+# ---------------------------------------------------------------- fs/open.c
+rep("fs/open.c",
+    "#include <linux/compat.h>\n\n#include \"internal.h\"\n",
+    "#include <linux/compat.h>\n"
+    "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern bool ksu_su_compat_enabled;\n"
+    "extern bool __ksu_is_allow_uid_for_current(uid_t uid);\n"
+    "extern int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n\n#include \"internal.h\"\n",
+    "open.includes")
+
+rep("fs/open.c",
+    "\tstruct vfsmount *mnt;\n\tint res;\n\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n",
+    "\tstruct vfsmount *mnt;\n\tint res;\n\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n"
+    "#ifdef CONFIG_KSU_SUSFS\n\tstruct filename *fname;\n#endif\n",
+    "open.decl")
+
+rep("fs/open.c",
+    "retry:\n\tres = user_path_at(dfd, filename, lookup_flags, &path);\n\tif (res)\n\t\tgoto out;\n",
+    "retry:\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tfname = getname_flags(filename, lookup_flags, NULL);\n"
+    "\tif (IS_ERR(fname)) {\n\t\tres = PTR_ERR(fname);\n\t\tgoto out;\n\t}\n\n"
+    "\tif (!susfs_is_current_proc_no_su() && ksu_su_compat_enabled &&\n"
+    "\t\t\tunlikely(__ksu_is_allow_uid_for_current(current_uid().val)))\n"
+    "\t\tksu_handle_faccessat(&dfd, &fname, &mode, NULL);\n\n"
+    "\tres = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
+    "#else\n"
+    "\tres = user_path_at(dfd, filename, lookup_flags, &path);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (res)\n\t\tgoto out;\n",
+    "open.do_faccessat")
+
+
+# ---------------------------------------------------------------- fs/exec.c
+rep("fs/exec.c",
+    "#include <linux/uaccess.h>\n#include <asm/mmu_context.h>\n",
+    "#include <linux/uaccess.h>\n"
+    "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n"
+    "#include <asm/mmu_context.h>\n",
+    "exec.include")
+
+rep("fs/exec.c",
+    "static int __do_execve_file(int fd, struct filename *filename,\n"
+    "\t\t\t    struct user_arg_ptr argv,\n"
+    "\t\t\t    struct user_arg_ptr envp,\n"
+    "\t\t\t    int flags, struct file *file)\n{\n"
+    "\tchar *pathbuf = NULL;\n\tstruct linux_binprm *bprm;\n"
+    "\tstruct files_struct *displaced;\n\tint retval;\n\n"
+    "\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);\n\n",
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern bool ksu_su_compat_enabled;\n"
+    "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,\n"
+    "\t\t\tvoid *envp, int *flags);\n"
+    "extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr,\n"
+    "\t\t\tvoid *argv, void *envp, int *flags, int *retval);\n"
+    "#ifndef KSU_NO_PREINIT\n"
+    "extern int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *argv_user);\n"
+    "extern int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr,\n"
+    "\t\t\tvoid *argv_user, void *envp_user, int *flags, int *retval, int *preinit_fd);\n"
+    "#endif // #ifndef KSU_NO_PREINIT\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
+    "static int __do_execve_file(int fd, struct filename *filename,\n"
+    "\t\t\t    struct user_arg_ptr argv,\n"
+    "\t\t\t    struct user_arg_ptr envp,\n"
+    "\t\t\t    int flags, struct file *file)\n{\n"
+    "\tchar *pathbuf = NULL;\n\tstruct linux_binprm *bprm;\n"
+    "\tstruct files_struct *displaced;\n\tint retval;\n"
+    "#ifdef CONFIG_KSU_SUSFS\n\tbool is_su_session = false;\n"
+    "#ifndef KSU_NO_PREINIT\n\tbool is_ksu_preinit_session = false;\n\tint preinit_fd = 0;\n"
+    "#endif // #ifndef KSU_NO_PREINIT\n#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
+    "\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (likely(susfs_is_current_proc_no_su()))\n\t\tgoto orig_flow;\n\n"
+    "\tif (ksu_su_compat_enabled)\n"
+    "\t\tis_su_session = !ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n\n"
+    "#ifndef KSU_NO_PREINIT\n"
+    "\tif (unlikely(current->pid == 1) && !is_su_session) {\n"
+    "\t\tif (fd == AT_FDCWD || !(flags & AT_EMPTY_PATH)) {\n"
+    "\t\t\tpreinit_fd = ksu_setup_preinit_file(&filename, &argv);\n"
+    "\t\t\tif (preinit_fd > 0)\n\t\t\t\tis_ksu_preinit_session = true;\n"
+    "\t\t}\n\t}\n"
+    "#endif // #ifndef KSU_NO_PREINIT\n\n"
+    "orig_flow:\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n\n",
+    "exec.__do_execve_file.head")
+
+rep("fs/exec.c",
+    "\tretval = exec_binprm(bprm);\n\tif (retval < 0)\n\t\tgoto out;\n",
+    "\tretval = exec_binprm(bprm);\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (unlikely(is_su_session))\n"
+    "\t\t(void)ksu_handle_post_execveat_sucompat(&fd, &filename, &argv, &envp, &flags, &retval);\n"
+    "#ifndef KSU_NO_PREINIT\n"
+    "\tif (unlikely(is_ksu_preinit_session)) {\n"
+    "\t\tif (ksu_preinit_handle_post_execveat(&fd, &filename, &argv, &envp, &flags,\n"
+    "\t\t\t\t&retval, &preinit_fd)) {\n"
+    "\t\t\tfree_bprm(bprm);\n\t\t\tis_ksu_preinit_session = false;\n"
+    "\t\t\tgoto orig_flow;\n\t\t}\n"
+    "\t\tgoto out_free;\n\t}\n"
+    "#endif // #ifndef KSU_NO_PREINIT\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (retval < 0)\n\t\tgoto out;\n",
+    "exec.__do_execve_file.post")
+
+
+# ---------------------------------------------------------------- fs/read_write.c
+rep("fs/read_write.c",
+    "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)\n{\n"
+    "\treturn ksys_read(fd, buf, count);\n}\n",
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern struct static_key_true ksu_is_init_rc_hook_enabled;\n"
+    "extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
+    "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)\n{\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (static_branch_unlikely(&ksu_is_init_rc_hook_enabled))\n"
+    "\t\tksu_handle_sys_read(fd, &buf, &count);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
+    "\treturn ksys_read(fd, buf, count);\n}\n",
+    "read_write.read")
+
+
+# ---------------------------------------------------------------- mm/memory.c
+rep("mm/memory.c",
+    "#include <linux/oom.h>\n\n#include <trace/events/kmem.h>\n",
+    "#include <linux/oom.h>\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n#include <linux/susfs_def.h>\n#endif\n"
+    "\n#include <trace/events/kmem.h>\n",
+    "memory.include")
+
+rep("mm/memory.c",
+    "\twhile (len) {\n\t\tint bytes, ret, offset;\n\t\tvoid *maddr;\n"
+    "\t\tstruct page *page = NULL;\n\n"
+    "\t\tret = get_user_pages_remote(tsk, mm, addr, 1,\n",
+    "\twhile (len) {\n\t\tint bytes, ret, offset;\n\t\tvoid *maddr;\n"
+    "\t\tstruct page *page = NULL;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+    "\t\tvma = find_vma(mm, addr);\n"
+    "\t\tif (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+    "\t\t\tbreak;\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\n"
+    "\t\tret = get_user_pages_remote(tsk, mm, addr, 1,\n",
+    "memory.access_remote_vm")
+
+
+# ---------------------------------------------------------------- kernel/sys.c
+rep("kernel/sys.c",
+    "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n{\n"
+    "\tstruct new_utsname tmp;\n\n\tdown_read(&uts_sem);\n"
+    "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n\tup_read(&uts_sem);\n",
+    "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+    "extern void susfs_spoof_uname(struct new_utsname *tmp);\n"
+    "#endif\n\n"
+    "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n{\n"
+    "\tstruct new_utsname tmp;\n\n\tdown_read(&uts_sem);\n"
+    "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
+    "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+    "\tsusfs_spoof_uname(&tmp);\n"
+    "#endif\n"
+    "\tup_read(&uts_sem);\n",
+    "ksys.newuname")
+
+
+# ---------------------------------------------------------------- kernel/kallsyms.c
+rep("kernel/kallsyms.c",
+    "\t} else\n\t\tseq_printf(m, \"%px %c %s\\n\", value,\n"
+    "\t\t\t   iter->type, iter->name);\n\treturn 0;\n}\n",
+    "\t} else\n"
+    "#ifndef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS\n"
+    "\t\tseq_printf(m, \"%px %c %s\\n\", value,\n"
+    "\t\t\t   iter->type, iter->name);\n"
+    "#else\n"
+    "\t{\n"
+    "\t\tif (strstr(iter->name, \"ksu_\") ||\n"
+    "\t\t    !strncmp(iter->name, \"susfs_\", 6) ||\n"
+    "\t\t    !strncmp(iter->name, \"ksud\", 4))\n"
+    "\t\t\treturn 0;\n"
+    "\t\tseq_printf(m, \"%px %c %s\\n\", value,\n"
+    "\t\t\t   iter->type, iter->name);\n\t}\n"
+    "#endif // #ifndef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS\n"
+    "\treturn 0;\n}\n",
+    "kallsyms.s_show")
+
+
+# ---------------------------------------------------------------- kernel/reboot.c
+rep("kernel/reboot.c",
+    "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,\n"
+    "\t\tvoid __user *, arg)\n{\n"
+    "\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);\n"
+    "\tchar buffer[256];\n\tint ret = 0;\n\n",
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\n"
+    "\t\t\t\t void __user **arg);\n"
+    "#endif\n\n"
+    "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,\n"
+    "\t\tvoid __user *, arg)\n{\n"
+    "\tchar buffer[256];\n\tint ret = 0;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\t/* supercall：ksud 通过 magic reboot 跟内核通讯，4.19 没有 prctl 通道 */\n"
+    "\tret = ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+    "\tif (ret)\n\t\tgoto orig_flow;\n"
+    "\treturn ret;\n"
+    "orig_flow:\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n\n",
+    "reboot.sys_reboot")
+
+
+# ============================================================================
+# 2. 执行
+# ============================================================================
+FILES = sorted(set(e[0] for e in EDITS))
+_skip = set(t for _, _, _, t, _ in EDITS if t.endswith("placeholder_skip"))
+EDITS = [e for e in EDITS if e[3] not in _skip]
+
+
+def run():
+    texts = {}
+    for p in FILES:
+        if not os.path.exists(p):
+            FAILED.append("%s: 文件不存在" % p)
+            continue
+        texts[p] = io.open(p, encoding="utf-8", errors="surrogateescape").read()
+
+    for path, anchor, repl, tag, count in EDITS:
+        if path not in texts:
+            continue
+        s = texts[path]
+        n = s.count(anchor)
+        if count == 0:
+            continue
+        if n != count:
+            FAILED.append("%-26s 锚点命中 %d 次（期望 %d）: %s"
+                          % (tag, n, count, anchor.strip().splitlines()[0][:60]))
+            continue
+        if tag.endswith(".guard") or "guard" in tag:
+            if anchor == repl:
+                FAILED.append("%s: 替换内容与锚点相同" % tag)
+                continue
+        s = s.replace(anchor, repl, count)
+        texts[path] = s
+        print("  ok  %s" % tag)
+
+    if FAILED:
+        print("\n==== 失败 %d 处，未写盘 ====" % len(FAILED))
+        for f in FAILED:
+            print("  !! %s" % f)
+        return 1
+
+    if DRY:
+        print("\n[check] 全部锚点命中，未写盘")
+        return 0
+
+    for p, s in texts.items():
+        io.open(p, "w", encoding="utf-8", errors="surrogateescape", newline="").write(s)
+        print("  written %s" % p)
+    return 0
+
+
+if __name__ == "__main__":
+    if not DRY:
+        compat_susfs_core()
+        # namespace.c 的两个全局 helper 追加到文件尾
+        ep = "fs/namespace.c"
+        if os.path.exists(ep):
+            tail = io.open(ep, encoding="utf-8").read()
+            if "susfs_get_non_sus_mnt_id_from_mnt" not in tail:
+                io.open(ep, "w", encoding="utf-8").write(tail + _sus_ns_tail)
+                print("  appended namespace.c helpers")
+    sys.exit(run())
