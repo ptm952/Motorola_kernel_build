@@ -368,17 +368,42 @@ rep("fs/namei.c",
     "namei.may_open")
 
 # may_o_create
+# 注意：必须插在函数里的声明（int error = ...）之后，
+# 否则会触发 -Wdeclaration-after-statement。
 rep("fs/namei.c",
     "static int may_o_create(const struct path *dir, struct dentry *dentry, umode_t mode)\n{\n"
-    "\tstruct user_namespace *s_user_ns;\n",
+    "\tstruct user_namespace *s_user_ns;\n"
+    "\tint error = security_path_mknod(dir, dentry, mode, 0);\n"
+    "\tif (error)\n\t\treturn error;\n\n",
     "static int may_o_create(const struct path *dir, struct dentry *dentry, umode_t mode)\n{\n"
     "\tstruct user_namespace *s_user_ns;\n"
+    "\tint error = security_path_mknod(dir, dentry, mode, 0);\n"
+    "\tif (error)\n\t\treturn error;\n\n"
     "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
     "\tif (dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {\n"
     "\t\tint err = inode_permission2(dir->mnt, dir->dentry->d_inode, MAY_WRITE | MAY_EXEC);\n"
     "\t\tif (err)\n\t\t\treturn err;\n\t\treturn -ENOENT;\n\t}\n"
-    "#endif\n",
+    "#endif\n\n",
     "namei.may_o_create")
+
+# 4.19 的 filename_lookup 是 static，fs/stat.c、fs/open.c 拿不到；
+# 在它定义之后加一个非 static 的薄封装，供 SUSFS 的 sucompat 钩子使用。
+rep("fs/namei.c",
+    "/* Returns 0 and nd will be valid on success; Retuns error, otherwise. */\n"
+    "static int path_parentat(struct nameidata *nd, unsigned flags,\n",
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "/* filename_lookup() 在 4.19 是 static，fs/stat.c / fs/open.c 用不到。\n"
+    " * 这里给一个薄封装（内部照样走 filename_lookup，会 putname 掉 name）。 */\n"
+    "int susfs_filename_lookup(int dfd, struct filename *name, unsigned flags,\n"
+    "\t\t\t  struct path *path)\n"
+    "{\n"
+    "\treturn filename_lookup(dfd, name, flags, path, NULL);\n"
+    "}\n"
+    "EXPORT_SYMBOL(susfs_filename_lookup);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
+    "/* Returns 0 and nd will be valid on success; Retuns error, otherwise. */\n"
+    "static int path_parentat(struct nameidata *nd, unsigned flags,\n",
+    "namei.susfs_filename_lookup")
 
 # lookup_open：命中 sus path 的 positive dentry 直接 ENOENT
 rep("fs/namei.c",
@@ -905,6 +930,8 @@ rep("fs/stat.c",
     "extern bool ksu_su_compat_enabled;\n"
     "extern bool __ksu_is_allow_uid_for_current(uid_t uid);\n"
     "extern int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);\n"
+    "extern int susfs_filename_lookup(int dfd, struct filename *name, unsigned flags,\n"
+    "\t\t\t  struct path *path);\n"
     "#endif // #ifdef CONFIG_KSU_SUSFS\n"
     "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
     "extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);\n"
@@ -987,8 +1014,8 @@ rep("fs/stat.c",
     "\tif (!susfs_is_current_proc_no_su() && ksu_su_compat_enabled &&\n"
     "\t\t\tunlikely(__ksu_is_allow_uid_for_current(current_uid().val)))\n"
     "\t\tksu_handle_stat(&dfd, &fname, &flags);\n\n"
-    "\t/* filename_lookup() 内部会 putname(fname)，这里不要再 put */\n"
-    "\terror = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
+    "\t/* 内部会 putname(fname)，这里不要再 put */\n"
+    "\terror = susfs_filename_lookup(dfd, fname, lookup_flags, &path);\n"
     "#else\n"
     "\terror = user_path_at(dfd, filename, lookup_flags, &path);\n"
     "#endif // #ifdef CONFIG_KSU_SUSFS\n"
@@ -1081,6 +1108,8 @@ rep("fs/open.c",
     "extern bool ksu_su_compat_enabled;\n"
     "extern bool __ksu_is_allow_uid_for_current(uid_t uid);\n"
     "extern int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);\n"
+    "extern int susfs_filename_lookup(int dfd, struct filename *name, unsigned flags,\n"
+    "\t\t\t  struct path *path);\n"
     "#endif // #ifdef CONFIG_KSU_SUSFS\n\n#include \"internal.h\"\n",
     "open.includes")
 
@@ -1099,7 +1128,7 @@ rep("fs/open.c",
     "\tif (!susfs_is_current_proc_no_su() && ksu_su_compat_enabled &&\n"
     "\t\t\tunlikely(__ksu_is_allow_uid_for_current(current_uid().val)))\n"
     "\t\tksu_handle_faccessat(&dfd, &fname, &mode, NULL);\n\n"
-    "\tres = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
+    "\tres = susfs_filename_lookup(dfd, fname, lookup_flags, &path);\n"
     "#else\n"
     "\tres = user_path_at(dfd, filename, lookup_flags, &path);\n"
     "#endif // #ifdef CONFIG_KSU_SUSFS\n"
