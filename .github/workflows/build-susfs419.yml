@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       skip_groups:
-        description: "二分开关：逗号分隔的 tag 前缀（ns / exec / read_write / namei / readdir / stat / open / statfs / procfd / procns / mmu / procbases / cmdline / memory / ksys / kallsyms / reboot），或 all。留空=全量钩子"
+        description: "二分开关：逗号分隔的 tag 前缀。留空=全量（一期+二期）。一期: ns / exec / read_write / namei / readdir / stat / open / statfs / procfd / procns / mmu / procbases / cmdline / memory / ksys / kallsyms / reboot。二期: ioprio / input / avc / hooks / selinuxfs / status / services。或 all=零钩子。"
         required: false
         default: ""
       artifact_name:
