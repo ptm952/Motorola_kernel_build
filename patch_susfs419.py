@@ -22,9 +22,15 @@ SPOOF_UNAME  SPOOF_CMDLINE  ENABLE_LOG  HIDE_KSU_SUSFS_SYMBOLS
 stage2 放行
 -----------
 AVC 日志伪装（4.19 挂 avc_dump_query）  PRIORITY_UID_FILTER（ioprio）
-INPUT 钩子  SELinux status 页伪装（ss/status.c）  setxattr 视角伪装
-依赖符号 susfs_ksu_sid / fake_status / ksu_selinux_hide_running /
-ksu_is_input_hook_enabled 等由 SukiSU-Nova 驱动原生提供。
+INPUT 钩子  SELinux status 页 sequence 保持（ss/status.c）  setxattr 视角伪装
+
+4.19 符号注意：Nova 的 feature/selinux_hide.c 被 >=5.10 守卫不参与编译，
+故 ksu_selinux_hide_running / fake_status / fake_status_initialize_key /
+initialize_fake_status 在 4.19 不存在——本脚本不引用它们，AVC 伪装改用
+SUSFS 自己的 static key susfs_is_avc_log_spoofing_enabled。
+susfs_ksu_sid / susfs_priv_app_sid / susfs_is_current_ksu_domain /
+ksu_is_input_hook_enabled 在 4.19 可用（无版本守卫的源文件里）。
+status 页伪装（selinuxfs.c 的 fake_status）在 4.19 不做。
 
 暂不做（stage3）
 ----------------
@@ -1523,7 +1529,9 @@ rep("security/selinux/hooks.c",
     "#include \"avc_ss.h\"\n\n"
     "struct selinux_state selinux_state __rticdata;\n"
     "#ifdef CONFIG_KSU_SUSFS\n"
-    "extern bool ksu_selinux_hide_running __read_mostly;\n"
+    "/* 4.19 上 Nova 的 selinux_hide.c 被 >=5.10 守卫、不参与编译，\n"
+    " * ksu_selinux_hide_running 不存在；改用 SUSFS 自己的 static key。 */\n"
+    "extern struct static_key_false susfs_is_avc_log_spoofing_enabled;\n"
     "extern int susfs_security_context_to_sid(struct selinux_state *state,\n"
     "\t\t\t\t    const char *scontext, u32 scontext_len, u32 *sid,\n"
     "\t\t\t\t    gfp_t gfp);\n"
@@ -1633,7 +1641,8 @@ rep("security/selinux/hooks.c",
     "\t\t\t\t\tconst char *name, const void *value,\n"
     "\t\t\t\t\tsize_t size, int flags)\n"
     "{\n"
-    "\tif (likely(current_uid().val >= 10000 && ksu_selinux_hide_running))\n"
+    "\tif (likely(current_uid().val >= 10000 &&\n"
+    "\t\t   static_branch_unlikely(&susfs_is_avc_log_spoofing_enabled)))\n"
     "\t\treturn susfs_selinux_inode_setxattr(dentry, name, value, size, flags);\n"
     "\treturn selinux_inode_setxattr(dentry, name, value, size, flags);\n"
     "}\n\n"
@@ -1643,7 +1652,8 @@ rep("security/selinux/hooks.c",
     "\t\t\t\t\t\tint flags)\n"
     "{\n"
     "\t/* 两个分支都是 void 函数，不能 return 它们的值 */\n"
-    "\tif (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {\n"
+    "\tif (likely(current_uid().val >= 10000 &&\n"
+    "\t\t   static_branch_unlikely(&susfs_is_avc_log_spoofing_enabled))) {\n"
     "\t\tsusfs_selinux_inode_post_setxattr(dentry, name, value, size, flags);\n"
     "\t\treturn;\n"
     "\t}\n"
@@ -1671,40 +1681,13 @@ rep("security/selinux/hooks.c",
     "#endif // #ifdef CONFIG_KSU_SUSFS\n",
     "hooks.lsm.setxattr")
 
-# ---- security/selinux/selinuxfs.c：status 页 + context/access transaction ----
-rep("security/selinux/selinuxfs.c",
-    "#include \"conditional.h\"\n",
-    "#include \"conditional.h\"\n\n"
-    "#ifdef CONFIG_KSU_SUSFS\n"
-    "extern struct page *fake_status;\n"
-    "extern struct static_key_false fake_status_initialize_key;\n"
-    "extern bool ksu_selinux_hide_running __read_mostly;\n"
-    "extern void initialize_fake_status(void);\n"
-    "#endif // #ifdef CONFIG_KSU_SUSFS\n",
-    "selinuxfs.extern")
-
-rep("security/selinux/selinuxfs.c",
-    "\tif (!status)\n"
-    "\t\treturn -ENOMEM;\n\n"
-    "\tfilp->private_data = status;\n",
-    "#ifdef CONFIG_KSU_SUSFS\n"
-    "\tif (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {\n"
-    "\t\tif (fake_status) {\n"
-    "\t\t\tfilp->private_data = fake_status;\n"
-    "\t\t\treturn 0;\n"
-    "\t\t}\n"
-    "\t}\n"
-    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
-    "\tif (!status)\n"
-    "\t\treturn -ENOMEM;\n\n"
-    "\tfilp->private_data = status;\n\n"
-    "#ifdef CONFIG_KSU_SUSFS\n"
-    "\tif (static_branch_unlikely(&fake_status_initialize_key)) {\n"
-    "\t\tif (!fake_status)\n"
-    "\t\t\tinitialize_fake_status();\n"
-    "\t}\n"
-    "#endif // #ifdef CONFIG_KSU_SUSFS\n",
-    "selinuxfs.status")
+# ---- security/selinux/selinuxfs.c：status 页伪装在 4.19 不做 ----
+# 上游依赖 fake_status / fake_status_initialize_key / initialize_fake_status /
+# ksu_selinux_hide_running，这些符号定义在 Nova 的 feature/selinux_hide.c，
+# 而该文件被 `#if LINUX_VERSION_CODE >= 5.10` 守卫，4.19 上不参与编译
+# （这正是管理器里 selinux_hide 显示 NOT_SUPPORTED 的原因）。
+# 强行引用会导致 vmlinux 链接阶段 undefined reference，故整块去掉。
+# AVC 日志伪装（avc.c）仍保留，改用 SUSFS 自己的 static key，不依赖 Nova。
 
 # ---- security/selinux/ss/status.c：ksu domain 更新状态时跳过 sequence++ ----
 # 4.19 的状态页字段在 state->ss->status_page / state->ss->status_lock
