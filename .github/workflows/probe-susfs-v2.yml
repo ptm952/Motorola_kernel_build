@@ -113,6 +113,20 @@ jobs:
             ${KERNEL_CONFIG}
           grep -E '^CONFIG_KSU_SUSFS=y' ../out/.config
 
+      # 单编某个 .o 时不会自动生成 include/generated/compile.h，
+      # 而 drivers/kernelsu/kernel_includes.h 第 8 行要 include 它
+      - name: Prepare generated headers
+        run: |
+          set -eo pipefail
+          export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
+          cd kernel-source
+          make ARCH=arm64 O=../out \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
+            prepare include/generated/compile.h 2>&1 | tail -10
+          ls -l ../out/include/generated/compile.h ../out/include/generated/utsrelease.h 2>&1
+
       - name: Compile fs/susfs.o only
         run: |
           set -eo pipefail
