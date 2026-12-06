@@ -115,17 +115,29 @@ jobs:
 
       # 单编某个 .o 时不会自动生成 include/generated/compile.h，
       # 而 drivers/kernelsu/kernel_includes.h 第 8 行要 include 它
+      # 单编某个 .o 时不会自动生成 include/generated/compile.h，
+      # 而 drivers/kernelsu/kernel_includes.h 第 8 行要 include 它。
+      # 4.19 的 Kbuild 没有 include/generated/compile.h 这个显式目标，
+      # 用 init/version.o 触发；万一还是没生成就写一个最小桩，保证探针能往下走。
       - name: Prepare generated headers
         run: |
           set -eo pipefail
           export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
+          MK="make ARCH=arm64 O=../out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-"
           cd kernel-source
-          make ARCH=arm64 O=../out \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
-            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
-            prepare include/generated/compile.h 2>&1 | tail -10
-          ls -l ../out/include/generated/compile.h ../out/include/generated/utsrelease.h 2>&1
+          $MK prepare 2>&1 | tail -5
+          $MK init/version.o 2>&1 | tail -8 || true
+          if [ ! -f ../out/include/generated/compile.h ]; then
+            echo "!! compile.h 未生成，写最小桩"
+            mkdir -p ../out/include/generated
+            cat > ../out/include/generated/compile.h <<'EOF'
+          #define UTS_VERSION "probe"
+          #define LINUX_COMPILE_BY "probe"
+          #define LINUX_COMPILE_HOST "probe"
+          #define LINUX_COMPILER "clang"
+          EOF
+          fi
+          ls -l ../out/include/generated/compile.h ../out/include/generated/utsrelease.h
 
       - name: Compile fs/susfs.o only
         run: |
