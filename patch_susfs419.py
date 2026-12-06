@@ -504,125 +504,70 @@ rep("fs/namespace.c",
     "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
     "ns.mnt_alloc_group_id")
 
-# 两个 alloc_vfsmnt 副本（照抄 4.19 原函数体，只改 mnt_id 分配方式）
-_sus_alloc = r'''#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-/*
- * alloc_vfsmnt() 的副本：给 ksu 进程 unshare 出来的 mount 直接沿用旧 mnt_id，
- * 不走 ida，靠 VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT 标记来识别（mnt_free_id 里用）。
- */
-static struct mount *susfs_alloc_unshare_ksu_vfsmnt(const char *name, int old_mnt_id)
-{
-	struct mount *mnt = kmem_cache_zalloc(mnt_cache, GFP_KERNEL);
+# ---- SUS_MOUNT 的两个假 mnt_id 分配器 ----
+# 不再手写 alloc_vfsmnt 的副本：手写副本一旦和真实树有出入，就会连锁报
+# implicit declaration / conflicting types。改成运行时从真实源码派生：
+#   1) 定位真实 alloc_vfsmnt 定义并取到函数结尾；
+#   2) 把 mnt_alloc_id 那段换成「沿用旧 id」/「从 DEFAULT_KSU_MNT_ID 起算」；
+#   3) 插到 alloc_vfsmnt 定义之后（保证 drop_mountpoint 等都已声明）。
+ALLOC_SIG = "static struct mount *alloc_vfsmnt(const char *name)"
+ALLOC_ID_BLOCK = ("\t\terr = mnt_alloc_id(mnt);\n"
+                  "\t\tif (err)\n"
+                  "\t\t\tgoto out_free_cache;\n")
 
-	if (mnt) {
-		mnt->mnt_id = old_mnt_id;
 
-		if (name) {
-			mnt->mnt_devname = kstrdup_const(name, GFP_KERNEL);
-			if (!mnt->mnt_devname)
-				goto out_free_cache;
-		}
+def build_alloc_helpers(src):
+    if src.count(ALLOC_SIG) != 1:
+        raise SystemExit("[ns] alloc_vfsmnt 定义出现 %d 次，无法派生 helper"
+                         % src.count(ALLOC_SIG))
+    i = src.index(ALLOC_SIG)
+    j = src.index("\n}\n", i) + 3
+    func = src[i:j]
+    if ALLOC_ID_BLOCK not in func:
+        print("========== 真实 alloc_vfsmnt 原文 ==========")
+        print(func)
+        raise SystemExit("[ns] 真实 alloc_vfsmnt 里没有预期的 mnt_alloc_id 段（原文已打印）")
 
-#ifdef CONFIG_SMP
-		mnt->mnt_pcp = alloc_percpu(struct mnt_pcp);
-		if (!mnt->mnt_pcp)
-			goto out_free_devname;
+    # unshare 版：沿用旧 mnt_id，不走 ida
+    u = func.replace(ALLOC_SIG,
+                     "static struct mount *susfs_alloc_unshare_ksu_vfsmnt("
+                     "const char *name, int old_mnt_id)", 1)
+    u = u.replace(ALLOC_ID_BLOCK, "\t\tmnt->mnt_id = old_mnt_id;\n", 1)
+    u = u.replace("\t\tint err;\n\n", "", 1)
+    u = u.replace("goto out_free_id;", "goto out_free_cache;")
+    # unshare 版不走 ida，out_free_id 标签必须整块删掉，否则 -Wunused-label 报错
+    u = u.replace("\nout_free_id:\n\tmnt_free_id(mnt);\n", "\n", 1)
 
-		this_cpu_add(mnt->mnt_pcp->mnt_count, 1);
-#else
-		mnt->mnt_count = 1;
-		mnt->mnt_writers = 0;
-#endif
-		mnt->mnt.data = NULL;
+    # non-unshare 版：假 mnt_id 从 DEFAULT_KSU_MNT_ID 起算
+    n = func.replace(ALLOC_SIG,
+                     "static struct mount *susfs_alloc_non_unshare_ksu_vfsmnt("
+                     "const char *name)", 1)
+    n = n.replace(ALLOC_ID_BLOCK,
+                  "\t\terr = ida_alloc_min(&mnt_id_ida, DEFAULT_KSU_MNT_ID, GFP_KERNEL);\n"
+                  "\t\tif (err < 0)\n"
+                  "\t\t\tgoto out_free_cache;\n"
+                  "\t\tmnt->mnt_id = err;\n", 1)
 
-		INIT_HLIST_NODE(&mnt->mnt_hash);
-		INIT_LIST_HEAD(&mnt->mnt_child);
-		INIT_LIST_HEAD(&mnt->mnt_mounts);
-		INIT_LIST_HEAD(&mnt->mnt_list);
-		INIT_LIST_HEAD(&mnt->mnt_expire);
-		INIT_LIST_HEAD(&mnt->mnt_share);
-		INIT_LIST_HEAD(&mnt->mnt_slave_list);
-		INIT_LIST_HEAD(&mnt->mnt_slave);
-		INIT_HLIST_NODE(&mnt->mnt_mp_list);
-		INIT_LIST_HEAD(&mnt->mnt_umounting);
-		init_fs_pin(&mnt->mnt_umount, drop_mountpoint);
-	}
-	return mnt;
+    body = ("\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+            "/* alloc_vfsmnt() 的派生副本：ksu unshare 出来的 mount 沿用旧 mnt_id，不走 ida；\n"
+            " * mnt_free_id() 靠 VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT 判断是否跳过 ida_free。 */\n"
+            + u +
+            "\n/* alloc_vfsmnt() 的派生副本：ksu 新建/单克隆的 mount 分配假 mnt_id。 */\n"
+            + n +
+            "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n")
+    return func, body
 
-#ifdef CONFIG_SMP
-out_free_devname:
-	kfree_const(mnt->mnt_devname);
-#endif
-out_free_cache:
-	kmem_cache_free(mnt_cache, mnt);
-	return NULL;
-}
 
-/*
- * alloc_vfsmnt() 的副本：给 ksu 进程新建/单克隆的 mount 分配假 mnt_id
- * （从 DEFAULT_KSU_MNT_ID 起算），这样 /proc/*/mountinfo 里一眼能筛出来。
- */
-static struct mount *susfs_alloc_non_unshare_ksu_vfsmnt(const char *name)
-{
-	struct mount *mnt = kmem_cache_zalloc(mnt_cache, GFP_KERNEL);
-	int res;
-
-	if (mnt) {
-		res = ida_alloc_min(&mnt_id_ida, DEFAULT_KSU_MNT_ID, GFP_KERNEL);
-		if (res < 0)
-			goto out_free_cache;
-		mnt->mnt_id = res;
-
-		if (name) {
-			mnt->mnt_devname = kstrdup_const(name, GFP_KERNEL);
-			if (!mnt->mnt_devname)
-				goto out_free_id;
-		}
-
-#ifdef CONFIG_SMP
-		mnt->mnt_pcp = alloc_percpu(struct mnt_pcp);
-		if (!mnt->mnt_pcp)
-			goto out_free_devname;
-
-		this_cpu_add(mnt->mnt_pcp->mnt_count, 1);
-#else
-		mnt->mnt_count = 1;
-		mnt->mnt_writers = 0;
-#endif
-		mnt->mnt.data = NULL;
-
-		INIT_HLIST_NODE(&mnt->mnt_hash);
-		INIT_LIST_HEAD(&mnt->mnt_child);
-		INIT_LIST_HEAD(&mnt->mnt_mounts);
-		INIT_LIST_HEAD(&mnt->mnt_list);
-		INIT_LIST_HEAD(&mnt->mnt_expire);
-		INIT_LIST_HEAD(&mnt->mnt_share);
-		INIT_LIST_HEAD(&mnt->mnt_slave_list);
-		INIT_LIST_HEAD(&mnt->mnt_slave);
-		INIT_HLIST_NODE(&mnt->mnt_mp_list);
-		INIT_LIST_HEAD(&mnt->mnt_umounting);
-		init_fs_pin(&mnt->mnt_umount, drop_mountpoint);
-	}
-	return mnt;
-
-#ifdef CONFIG_SMP
-out_free_devname:
-	kfree_const(mnt->mnt_devname);
-#endif
-out_free_id:
-	mnt_free_id(mnt);
-out_free_cache:
-	kmem_cache_free(mnt_cache, mnt);
-	return NULL;
-}
-#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-
-'''
-
-rep("fs/namespace.c",
-    "static struct mount *alloc_vfsmnt(const char *name)\n{",
-    _sus_alloc + "static struct mount *alloc_vfsmnt(const char *name)\n{",
-    "ns.sus_alloc")
+def ns_alloc_apply(src):
+    # 注意：不能用 susfs_alloc_unshare_ksu_vfsmnt 这个名字判断，
+    # 因为 clone_mnt 的钩子里已经有调用点；必须判断「定义」是否已存在。
+    if "static struct mount *susfs_alloc_unshare_ksu_vfsmnt(" in src:
+        print("  ok  ns.sus_alloc (already present)")
+        return src
+    func, body = build_alloc_helpers(src)
+    check_comment_safety("ns.sus_alloc", body)
+    print("  ok  ns.sus_alloc (derived from real alloc_vfsmnt, %d 行)" % body.count("\n"))
+    return src.replace(func, func + body, 1)
 
 # vfs_kern_mount（4.19 没有 vfs_create_mount）
 rep("fs/namespace.c",
@@ -1345,6 +1290,70 @@ _skip = set(t for _, _, _, t, _ in EDITS if t.endswith("placeholder_skip"))
 EDITS = [e for e in EDITS if e[3] not in _skip]
 
 
+def check_comment_safety(tag, text):
+    """用状态机扫一遍要插入内核源码的文本，揪出被提前闭合的注释。
+
+    真实踩过的坑：注释里写了 /proc/*/mountinfo，中间的 */ 提前闭合了注释，
+    后面剩下的中文和真正的 */ 变成代码，clang 解析到这里直接崩，把紧随其后的
+    两个函数定义整段吃掉 —— 表现为「定义明明在前面，却报 implicit declaration」。
+
+    检测手段：在「代码态」下遇到 */ 一定是错的（注释不可能在代码里结束）。
+    """
+    i, n = 0, len(text)
+    state = "code"
+    while i < n:
+        c = text[i]
+        two = text[i:i + 2]
+        if state == "code":
+            if two == "/*":
+                state = "block"
+                i += 2
+                continue
+            if two == "//":
+                state = "line"
+                i += 2
+                continue
+            if two == "*/":
+                raise SystemExit(
+                    "[%s] 代码态遇到 */，说明前面的注释被提前闭合了"
+                    "（常见于注释里写 /proc/*/xxx）：\n%s"
+                    % (tag, text[max(0, i - 120):i + 40]))
+            if c == '"':
+                state = "str"
+                i += 1
+                continue
+            if c == "'":
+                state = "chr"
+                i += 1
+                continue
+        elif state == "block":
+            if two == "*/":
+                state = "code"
+                i += 2
+                continue
+        elif state == "line":
+            if c == "\n":
+                state = "code"
+        elif state == "str":
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                state = "code"
+        elif state == "chr":
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                state = "code"
+        i += 1
+
+    if state == "block":
+        raise SystemExit("[%s] 插入文本里有未闭合的 /* 注释" % tag)
+    if state == "str":
+        raise SystemExit("[%s] 插入文本里有未闭合的字符串" % tag)
+
+
 def run():
     texts = {}
     for p in FILES + [a[0] for a in APPENDS]:
@@ -1370,9 +1379,14 @@ def run():
             if anchor == repl:
                 FAILED.append("%s: 替换内容与锚点相同" % tag)
                 continue
+        check_comment_safety(tag, repl)
         s = s.replace(anchor, repl, count)
         texts[path] = s
         print("  ok  %s" % tag)
+
+    # 需要读真实源码再派生的编辑（namespace 的两个假 mnt_id 分配器）
+    if "fs/namespace.c" in texts:
+        texts["fs/namespace.c"] = ns_alloc_apply(texts["fs/namespace.c"])
 
     # 整行追加型（Makefile 这类续行敏感的文件只能这么干）
     for path, line in APPENDS:
@@ -1412,6 +1426,7 @@ if __name__ == "__main__":
         if os.path.exists(ep):
             tail = io.open(ep, encoding="utf-8").read()
             if "susfs_get_non_sus_mnt_id_from_mnt" not in tail:
+                check_comment_safety("ns.tail", _sus_ns_tail)
                 io.open(ep, "w", encoding="utf-8").write(tail + _sus_ns_tail)
                 print("  appended namespace.c helpers")
     sys.exit(run())
