@@ -1,0 +1,133 @@
+name: Probe SUSFS v2 on nio 4.19 (compile-only)
+
+# 目的：只编 fs/susfs.c 和 drivers/kernelsu/ksu_main.o 两个目标，
+# 快速拿到 4.19 上与 SUSFS v2 的编译冲突清单，不跑完整 40 分钟构建。
+# 用法：Actions → 本工作流 → Run workflow，约 8~12 分钟出结果。
+
+on:
+  workflow_dispatch:
+
+env:
+  KERNEL_SOURCE: "https://github.com/Aessd/kernel_motorola_sm8250.git"
+  KERNEL_SOURCE_BRANCH: "erofs"
+  KERNEL_CONFIG: "nio_defconfig"
+  SUKISU_REPO: "https://github.com/SukiSU-Nova/SukiSU-Nova.git"
+  SUSFS_BASE: "https://gitlab.com/simonpunk/susfs4ksu/-/raw/gki-android12-5.10/kernel_patches"
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: Install deps
+        run: |
+          apt-get update
+          apt-get install -y git curl ca-certificates python2 python3 libncurses5 libselinux1-dev \
+            libssl-dev libelf-dev zlib1g-dev \
+            patch bc bison flex build-essential cpio kmod rsync xz-utils zip unzip file
+
+      - name: Pull toolchain
+        run: |
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 aarch64-linux-android-4.9
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 arm-linux-androideabi-4.9
+          git clone --depth=1 https://github.com/xiangfeidexiaohuo/Snapdragon-LLVM.git clang
+
+      - name: Pull kernel source + SukiSU-Nova
+        run: |
+          set -eo pipefail
+          git clone --depth=1 -b "${KERNEL_SOURCE_BRANCH}" "${KERNEL_SOURCE}" kernel-source
+          git clone --depth=1 -b builtin "${SUKISU_REPO}" kernel-source/KernelSU
+
+      - name: Integrate KSU + SUSFS v2 sources
+        run: |
+          set -eo pipefail
+          cd kernel-source
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          # 4.19 没有 linux/static_call.h
+          sed -i 's|^#include <linux/static_call.h>$|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|' drivers/kernelsu/kernel_includes.h
+          # KPM 只支持 5.10+
+          sed -i '/^#define KSU_CAN_USE_KPM$/d' drivers/kernelsu/kernel_compat.h
+
+          # 拉 SUSFS v2.4.0 三个源文件
+          curl -fsSL -o fs/susfs.c                        "${SUSFS_BASE}/fs/susfs.c"
+          curl -fsSL -o include/linux/susfs.h             "${SUSFS_BASE}/include/linux/susfs.h"
+          curl -fsSL -o include/linux/susfs_def.h         "${SUSFS_BASE}/include/linux/susfs_def.h"
+          grep -m1 'SUSFS_VERSION' include/linux/susfs.h
+          echo "--- fs/Makefile 注册 susfs.o ---"
+          grep -q 'susfs.o' fs/Makefile || printf '\nobj-$(CONFIG_KSU_SUSFS) += susfs.o\n' >> fs/Makefile
+          tail -3 fs/Makefile
+
+      - name: Enable config
+        run: |
+          set -eo pipefail
+          cd kernel-source
+          cat >> arch/arm64/configs/${KERNEL_CONFIG} <<'EOF'
+
+          # ---- KSU (SukiSU-Nova builtin, 4.19) ----
+          CONFIG_KSU=y
+          CONFIG_KSU_DEBUG=n
+          CONFIG_KPM=n
+          CONFIG_THREAD_INFO_IN_TASK=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_OVERLAY_FS_METACOPY=y
+
+          # ---- SUSFS v2 ----
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_SUS_OVERLAYFS=y
+          EOF
+
+      - name: Configure
+        run: |
+          set -eo pipefail
+          export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
+          cd kernel-source
+          make ARCH=arm64 O=../out \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
+            ${KERNEL_CONFIG}
+          grep -E '^CONFIG_KSU_SUSFS=y' ../out/.config
+
+      - name: Compile fs/susfs.o only
+        run: |
+          set -eo pipefail
+          export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
+          cd kernel-source
+          make -j$(nproc) ARCH=arm64 O=../out \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
+            fs/susfs.o 2>&1 | tail -60
+
+      - name: Compile drivers/kernelsu/ksu_main.o only
+        run: |
+          set -eo pipefail
+          export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
+          cd kernel-source
+          make -j$(nproc) ARCH=arm64 O=../out \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
+            drivers/kernelsu/ksu_main.o 2>&1 | tail -60
+
+      - name: Result check
+        run: |
+          set +e
+          ls -l out/fs/susfs.o out/drivers/kernelsu/ksu_main.o 2>&1
+          echo "=== 导出 susfs.c 里引用、但 4.19 树可能没有的符号 ==="
+          grep -oE '\b(vfs_getattr|path_umount|kernel_write|iter_file_name|kstat_|d_path|getname_kernel|kvmalloc|kvfree)\b' kernel-source/fs/susfs.c | sort | uniq -c
