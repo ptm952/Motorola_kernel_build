@@ -191,13 +191,39 @@ jobs:
           $MK init/version.o 2>&1 | tail -3 || true
           $MK security/selinux/ 2>&1 | tail -3 || true
           echo "=== 单编 18 个被改文件 + susfs/ksu ==="
+          # 全量落盘（不 tail），否则第一个真正的 error 会被截掉看不见
           $MK -j$(nproc --all) \
             fs/susfs.o fs/readdir.o fs/namei.o fs/namespace.o fs/stat.o fs/statfs.o \
             fs/open.o fs/exec.o fs/read_write.o fs/proc/fd.o fs/proc/task_mmu.o \
             fs/proc/base.o fs/proc_namespace.o fs/proc/cmdline.o mm/memory.o \
             kernel/sys.o kernel/kallsyms.o kernel/reboot.o \
-            drivers/kernelsu/ksu_main.o 2>&1 | tail -40
+            drivers/kernelsu/ksu_main.o 2>&1 | tee ../preflight.log
           echo "=== preflight OK ==="
+
+      - name: Preflight diagnostics (on failure only)
+        if: failure()
+        run: |
+          set +e
+          echo "########## preflight.log 行数 ##########"
+          wc -l preflight.log 2>/dev/null || echo "(preflight.log 不存在)"
+          echo "########## 所有 error 行 ##########"
+          grep -nE '(: error:|fatal error:|undefined reference|ld: )' preflight.log 2>/dev/null | head -80
+          echo "########## 每个 error 前后 15 行 ##########"
+          for L in $(grep -nE '(: error:|fatal error:)' preflight.log 2>/dev/null | cut -d: -f1 | head -6); do
+            S=$((L>15 ? L-15 : 1))
+            echo "----- around line $L -----"
+            sed -n "${S},$((L+15))p" preflight.log
+          done
+          echo "########## 我们改过的文件里出现的 warning ##########"
+          grep -nE 'warning:' preflight.log 2>/dev/null | grep -E 'namei|namespace|readdir|statfs|/stat\.c|open\.c|exec\.c|task_mmu|proc/fd|proc/base|proc_namespace|cmdline|memory\.c|kallsyms|reboot|sys\.c|susfs|kernelsu' | head -40
+
+      - name: Upload preflight log
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: preflight-log
+          path: preflight.log
+          if-no-files-found: ignore
 
       - name: Build kernel
         run: |
@@ -219,21 +245,19 @@ jobs:
         if: failure()
         run: |
           set +e
-          echo "########## build.log 行数 ##########"
-          wc -l build.log
-          echo "########## 所有 error 行 ##########"
-          grep -nE '(: error:|fatal error:|undefined reference|ld: )' build.log | head -60
-          echo "########## 第一个 error 前后 25 行 ##########"
-          FIRST=$(grep -nE '(: error:|fatal error:|undefined reference|ld: )' build.log | head -1 | cut -d: -f1)
-          if [ -n "$FIRST" ]; then
-            S=$((FIRST>25 ? FIRST-25 : 1))
-            sed -n "${S},$((FIRST+25))p" build.log
-          else
-            echo "(没有 error 关键字，打印最后 100 行)"
-            tail -100 build.log
-          fi
-          echo "########## Error 1/2 位置 ##########"
-          grep -nE 'Error [12]' build.log | tail -20
+          for f in build.log preflight.log; do
+            [ -f "$f" ] || continue
+            echo "########## $f 行数 ##########"
+            wc -l "$f"
+            echo "########## $f 所有 error 行 ##########"
+            grep -nE '(: error:|fatal error:|undefined reference|ld: )' "$f" | head -60
+            echo "########## $f 第一个 error 前后 25 行 ##########"
+            FIRST=$(grep -nE '(: error:|fatal error:|undefined reference|ld: )' "$f" | head -1 | cut -d: -f1)
+            if [ -n "$FIRST" ]; then
+              S=$((FIRST>25 ? FIRST-25 : 1))
+              sed -n "${S},$((FIRST+25))p" "$f"
+            fi
+          done
 
       - name: Save applied diff
         if: always()
