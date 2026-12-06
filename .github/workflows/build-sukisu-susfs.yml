@@ -81,6 +81,36 @@ jobs:
           echo "--- KSU Kconfig options ---"
           grep -nE '^config KSU' KernelSU/kernel/Kconfig
 
+          # 4.19 没有 include/linux/static_call.h（5.10 才引入），
+          # 而 kernel_includes.h:76 是无条件 include，驱动里也没有任何 static_call API 调用
+          # → 用版本守卫包起来（已实测：这是上一轮 Error 1 的唯一原因）
+          sed -i 's|^#include <linux/static_call.h>$|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|' drivers/kernelsu/kernel_includes.h
+          echo "--- static_call.h 已加版本守卫 ---"
+          grep -n -B1 -A1 'static_call.h' drivers/kernelsu/kernel_includes.h
+
+          # 预检：驱动引用的每个 <linux/*.h> 必须能在本内核树里解析到，
+          # 否则在 40 分钟编译的中途才炸。这里 10 秒内列出全部缺失项并 fail。
+          echo "--- header preflight ---"
+          MISS=""
+          for h in $(grep -rhoE '#include <linux/[a-zA-Z0-9_/]+\.h>' drivers/kernelsu | sed 's/#include <//; s/>//' | sort -u); do
+            case "$h" in
+              linux/version.h) continue ;;                     # make prepare 生成
+              linux/susfs.h|linux/susfs_def.h) continue ;;      # 下一步随 SUSFS 一起放进 include/linux
+              linux/static_call.h|linux/hex.h) continue ;;       # 已被版本守卫包住，4.19 不会真的 include
+            esac
+            if [ -f "include/$h" ] || [ -f "include/uapi/$h" ] || \
+               [ -f "arch/arm64/include/$h" ] || [ -f "arch/arm64/include/uapi/$h" ]; then
+              continue
+            fi
+            MISS="$MISS $h"
+          done
+          if [ -n "$MISS" ]; then
+            echo "::error::以下头文件在本内核树中不存在，编译必失败：$MISS"
+            for h in $MISS; do echo "   MISSING $h"; done
+            exit 1
+          fi
+          echo "header preflight OK"
+
       # builtin 分支只带 SUSFS 的 supercall 胶水，本体要自己补。
       # 4.19 树上 p50 补丁有 5 个 hunk 会 reject（已实测），下面用脚本补齐：
       #   sched.h        → 补 task_struct 字段（优先复用 ANDROID_KABI_RESERVE 槽位）
@@ -170,15 +200,46 @@ jobs:
 
       - name: Build kernel
         run: |
-          set -e
           export KBUILD_BUILD_USER="hiahia"
           export KBUILD_BUILD_HOST="workbuddy"
           export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
           cd kernel-source
+          # 全量落盘，失败时由下一步自动把 error 段落打出来，
+          # 避免只能看到尾部一屏 "Error 2" 而无从定位
           make -j$(nproc --all) ARCH=arm64 O=../out \
             CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
-            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-
+            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
+            2>&1 | tee ../build.log
+
+      # 只在编译失败时执行：把真正的错误段落抓出来（默认日志尾部看不到）
+      - name: Build diagnostics (on failure only)
+        if: failure()
+        run: |
+          set +e
+          echo "########## build.log 统计 ##########"
+          wc -l build.log
+          echo "########## 所有 error: 行 ##########"
+          grep -nE '(: error:|fatal error:|undefined reference|ld: )' build.log | head -60
+          echo "########## 第一个 error 的前后 25 行 ##########"
+          FIRST=$(grep -nE '(: error:|fatal error:|undefined reference|ld: )' build.log | head -1 | cut -d: -f1)
+          if [ -n "$FIRST" ]; then
+            S=$((FIRST>25 ? FIRST-25 : 1))
+            sed -n "${S},$((FIRST+25))p" build.log
+          else
+            echo "(没有匹配到 error 关键字，打印最后 80 行)"
+            tail -80 build.log
+          fi
+          echo "########## Error 1/2 出现位置 ##########"
+          grep -nE 'Error [12]' build.log | tail -20
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
 
       # builtin 分支是原生实现，可能没有 SUSFS_VERSION 字符串，
       # 所以用「对象文件 + 字符串痕迹」双路判定，避免误报
