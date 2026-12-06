@@ -1308,18 +1308,24 @@ rep("mm/memory.c",
 
 
 # ---------------------------------------------------------------- kernel/sys.c
+# 必须带 static key 守卫！susfs_spoof_uname() 内部没有任何保护，会无条件
+# strscpy(tmp->release, my_uname.release, ...)；而 my_uname 在用户态调
+# CMD_SUSFS_SET_UNAME 之前是全零静态结构 -> 每次 uname() 都把 release/version
+# 抹成空串 -> init 早期初始化失败 -> panic（实测表现为回 fastboot）。
 rep("kernel/sys.c",
     "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n{\n"
     "\tstruct new_utsname tmp;\n\n\tdown_read(&uts_sem);\n"
     "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n\tup_read(&uts_sem);\n",
     "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+    "extern struct static_key_false susfs_is_uname_spoof_buffer_set;\n"
     "extern void susfs_spoof_uname(struct new_utsname *tmp);\n"
     "#endif\n\n"
     "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n{\n"
     "\tstruct new_utsname tmp;\n\n\tdown_read(&uts_sem);\n"
     "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
     "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
-    "\tsusfs_spoof_uname(&tmp);\n"
+    "\tif (static_branch_likely(&susfs_is_uname_spoof_buffer_set))\n"
+    "\t\tsusfs_spoof_uname(&tmp);\n"
     "#endif\n"
     "\tup_read(&uts_sem);\n",
     "ksys.newuname")
