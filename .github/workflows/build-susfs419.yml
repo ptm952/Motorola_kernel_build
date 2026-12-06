@@ -202,7 +202,13 @@ jobs:
           MK="make ARCH=arm64 O=../out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-"
           $MK prepare 2>&1 | tail -3
           $MK init/version.o 2>&1 | tail -3 || true
-          echo "=== 单编 25 个被改文件（含 stage2 SELinux/ioprio/input）+ susfs/ksu ==="
+          # 必须先编 SELinux：它会生成 security/selinux/flask.h，
+          # 而 drivers/kernelsu/ksu_main.c 通过 security.h 间接 include 它。
+          # 4.19 的 SELinux 是单模块 selinux.o（ss/ 无独立 Makefile），
+          # 编它会把 avc/hooks/selinuxfs/services/status 全部作为依赖编出来。
+          echo "=== 先编 SELinux（生成 flask.h + 校验 stage2 钩子）==="
+          $MK security/selinux/selinux.o 2>&1 | tee ../preflight.log
+          echo "=== 再单编其余被改文件（含 stage1 fs/kernel + stage2 ioprio/input + ksu）==="
           # 全量落盘（不 tail），否则第一个真正的 error 会被截掉看不见
           $MK -j$(nproc --all) \
             fs/susfs.o fs/readdir.o fs/namei.o fs/namespace.o fs/stat.o fs/statfs.o \
@@ -210,11 +216,7 @@ jobs:
             fs/proc/base.o fs/proc_namespace.o fs/proc/cmdline.o mm/memory.o \
             kernel/sys.o kernel/kallsyms.o kernel/reboot.o \
             block/ioprio.o drivers/input/input.o \
-            drivers/kernelsu/ksu_main.o 2>&1 | tee ../preflight.log
-          # 4.19 的 SELinux 是单模块 selinux.o（ss/ 不是独立 kbuild 目录，
-          # 没有 ss/Makefile），直接编 selinux.o 会把 avc/hooks/selinuxfs/
-          # services/status 全部作为依赖编出来
-          $MK security/selinux/selinux.o 2>&1 | tee -a ../preflight.log
+            drivers/kernelsu/ksu_main.o 2>&1 | tee -a ../preflight.log
           echo "=== preflight OK ==="
 
       - name: Preflight diagnostics (on failure only)
