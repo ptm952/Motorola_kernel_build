@@ -752,6 +752,9 @@ struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt)
 '''
 
 
+NS_POST = [ns_alloc_apply]
+
+
 # ---------------------------------------------------------------- fs/proc_namespace.c
 rep("fs/proc_namespace.c",
     "#include <linux/sched/task.h>\n\n#include \"proc/internal.h\"",
@@ -1350,9 +1353,27 @@ rep("kernel/reboot.c",
 # ============================================================================
 # 2. 执行
 # ============================================================================
+# ---- 二分开关：SUSFS_SKIP 环境变量，逗号分隔的 tag 前缀，或 all ----
+# 例：SUSFS_SKIP=ns,exec,read_write  就跳过 tag 以 ns. / exec. / read_write. 开头的插入
+#     SUSFS_SKIP=all                就一条钩子都不插（只留 SUSFS 核心 + KSU 驱动）
+SKIP_RAW = os.environ.get("SUSFS_SKIP", "").strip()
+SKIP = set(x.strip() for x in SKIP_RAW.split(",") if x.strip())
+SKIP_ALL = "all" in SKIP
+
+
+def _is_skipped(tag):
+    if SKIP_ALL:
+        return True
+    for pfx in SKIP:
+        if tag == pfx or tag.startswith(pfx + "."):
+            return True
+    return False
+
+
 FILES = sorted(set(e[0] for e in EDITS))
 _skip = set(t for _, _, _, t, _ in EDITS if t.endswith("placeholder_skip"))
 EDITS = [e for e in EDITS if e[3] not in _skip]
+_total = len(EDITS)
 
 
 def check_comment_safety(tag, text):
@@ -1419,7 +1440,24 @@ def check_comment_safety(tag, text):
         raise SystemExit("[%s] 插入文本里有未闭合的字符串" % tag)
 
 
+EDITS = [e for e in EDITS if not _is_skipped(e[3])]
+# APPENDS 只有 fs/Makefile 的 susfs.o 注册，必须永远保留：
+# 少了它 fs/susfs.o 不参与编译，KSU 的 dispatch.c 会引用不到 susfs_* 符号，链接直接失败。
+# 所以二分开关不影响 APPENDS。
+if SKIP_ALL or _is_skipped("ns.sus_alloc"):
+    NS_POST = []
+if SKIP_ALL or _is_skipped("ns.tail"):
+    NS_SKIP_TAIL = True
+else:
+    NS_SKIP_TAIL = False
+
+
 def run():
+    if SKIP:
+        print("=== 二分模式：SUSFS_SKIP=%s，已跳过 %d/%d 条插入 ==="
+              % (SKIP_RAW, _total - len(EDITS), _total))
+    else:
+        print("=== 全量模式：%d 条插入 ===" % len(EDITS))
     texts = {}
     for p in FILES + [a[0] for a in APPENDS]:
         if p in texts:
@@ -1450,7 +1488,7 @@ def run():
         print("  ok  %s" % tag)
 
     # 需要读真实源码再派生的编辑（namespace 的两个假 mnt_id 分配器）
-    if "fs/namespace.c" in texts:
+    if "fs/namespace.c" in texts and NS_POST:
         texts["fs/namespace.c"] = ns_alloc_apply(texts["fs/namespace.c"])
 
     # 整行追加型（Makefile 这类续行敏感的文件只能这么干）
@@ -1489,7 +1527,7 @@ if __name__ == "__main__":
         compat_susfs_core()
         # namespace.c 的两个全局 helper 追加到文件尾
         ep = "fs/namespace.c"
-        if os.path.exists(ep):
+        if os.path.exists(ep) and not NS_SKIP_TAIL:
             tail = io.open(ep, encoding="utf-8").read()
             if "susfs_get_non_sus_mnt_id_from_mnt" not in tail:
                 check_comment_safety("ns.tail", _sus_ns_tail)
