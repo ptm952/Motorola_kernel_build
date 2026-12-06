@@ -1,0 +1,259 @@
+name: Build Kernel (SukiSU-Nova + SUSFS v2 手工移植) for nio 4.19
+
+# 目标：4.19 内核 + SukiSU-Nova(builtin) + SUSFS v2.4.0 全特性
+# 与上一版（build-sukisu-susfs.yml）的区别：
+#   不再用上游 5.10 补丁 patch -p1，改由仓库根目录的 patch_susfs419.py
+#   对 4.19 源文件做锚点精确插入（每处先校验锚点唯一，找不到直接失败）。
+#
+# 上传两个文件：
+#   1) patch_susfs419.py                -> 仓库根目录
+#   2) build-susfs419.yml               -> .github/workflows/
+#
+# Actions 里手动 Run workflow 即可，不需要改 config.env。
+
+on:
+  workflow_dispatch:
+
+env:
+  KERNEL_SOURCE: "https://github.com/Aessd/kernel_motorola_sm8250.git"
+  KERNEL_SOURCE_BRANCH: "erofs"
+  KERNEL_CONFIG: "nio_defconfig"
+  ANYKERNEL_SOURCE: "https://github.com/osm0sis/AnyKernel3.git"
+  ANYKERNEL_SOURCE_BRANCH: "master"
+  SUKISU_REPO: "https://github.com/SukiSU-Nova/SukiSU-Nova.git"
+  SUSFS_BASE: "https://gitlab.com/simonpunk/susfs4ksu/-/raw/gki-android12-5.10/kernel_patches"
+  TOOLCHAIN_GCC64: "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9"
+  TOOLCHAIN_GCC32: "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9"
+  TOOLCHAIN_CLANG: "https://github.com/xiangfeidexiaohuo/Snapdragon-LLVM.git"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
+    # 容器默认 shell 是 dash，不认识 -o pipefail，统一 bash
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Install deps
+        run: |
+          apt-get update
+          apt-get install -y git curl ca-certificates python3 libncurses5 libselinux1-dev \
+            libssl-dev libelf-dev zlib1g-dev patch bc bison flex build-essential cpio \
+            kmod rsync xz-utils zip unzip file
+
+      # ubuntu:22.04 镜像里没有 git，不能先 actions/checkout。
+      # 工作流和 patch_susfs419.py 通过下面的 raw 下载拿到。
+      - name: Fetch our patch script
+        run: |
+          set -eo pipefail
+          REPO="${{ github.repository }}"
+          SHA="${{ github.sha }}"
+          # 容器里没有 git，不能先 actions/checkout；改用 raw 取本仓库里的脚本。
+          # 先取本次 commit 对应的版本，失败再退回默认分支。
+          if ! curl -fsSL -o patch_susfs419.py \
+              "https://raw.githubusercontent.com/${REPO}/${SHA}/patch_susfs419.py"; then
+            echo "raw@sha 失败，改用默认分支"
+            curl -fsSL -o patch_susfs419.py \
+              "https://raw.githubusercontent.com/${REPO}/HEAD/patch_susfs419.py"
+          fi
+          wc -l patch_susfs419.py
+          head -3 patch_susfs419.py
+
+      - name: Pull toolchain
+        run: |
+          set -eo pipefail
+          git clone --depth=1 "${TOOLCHAIN_GCC64}" aarch64-linux-android-4.9
+          git clone --depth=1 "${TOOLCHAIN_GCC32}" arm-linux-androideabi-4.9
+          git clone --depth=1 "${TOOLCHAIN_CLANG}" clang
+
+      - name: Pull kernel source + SukiSU-Nova
+        run: |
+          set -eo pipefail
+          git clone --depth=1 -b "${KERNEL_SOURCE_BRANCH}" "${KERNEL_SOURCE}" kernel-source
+          git clone --depth=1 -b builtin "${SUKISU_REPO}" kernel-source/KernelSU
+
+      - name: Integrate KernelSU
+        run: |
+          set -eo pipefail
+          cd kernel-source
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          # 4.19 没有 linux/static_call.h（5.10 才有）
+          sed -i 's|^#include <linux/static_call.h>$|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|' drivers/kernelsu/kernel_includes.h
+          # KPM 只支持 5.10+，4.19 上 access_ok 是 3 参数宏，必须摘掉开关
+          sed -i '/^#define KSU_CAN_USE_KPM$/d' drivers/kernelsu/kernel_compat.h
+          echo "--- KSU integrated ---"
+          grep -n 'KSU_CAN_USE_KPM' drivers/kernelsu/kernel_compat.h || echo "(KPM off)"
+
+      - name: Copy SUSFS v2.4.0 sources
+        run: |
+          set -eo pipefail
+          cd kernel-source
+          curl -fsSL -o fs/susfs.c                 "${SUSFS_BASE}/fs/susfs.c"
+          curl -fsSL -o include/linux/susfs.h      "${SUSFS_BASE}/include/linux/susfs.h"
+          curl -fsSL -o include/linux/susfs_def.h  "${SUSFS_BASE}/include/linux/susfs_def.h"
+          grep -m1 'SUSFS_VERSION' include/linux/susfs.h
+          wc -l fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h
+
+      - name: Apply 4.19 hook patch (dry-run check)
+        run: |
+          set -eo pipefail
+          cp "$GITHUB_WORKSPACE/patch_susfs419.py" kernel-source/patch_susfs419.py
+          cd kernel-source
+          python3 patch_susfs419.py --check
+          echo "=== dry-run passed ==="
+
+      - name: Apply 4.19 hook patch
+        run: |
+          set -eo pipefail
+          cd kernel-source
+          python3 patch_susfs419.py
+          echo "=== 残留 .rej / .orig 检查 ==="
+          find . -name '*.rej' -o -name '*.orig' | head || true
+          echo "=== 插入点统计（应为 0 的项会打印 0）==="
+          for p in fs/readdir.c fs/namei.c fs/namespace.c fs/stat.c fs/statfs.c fs/open.c \
+                   fs/exec.c fs/proc/fd.c fs/proc/task_mmu.c fs/proc/base.c fs/proc_namespace.c \
+                   fs/read_write.c fs/proc/cmdline.c mm/memory.c kernel/sys.c kernel/kallsyms.c \
+                   kernel/reboot.c fs/Makefile; do
+            printf '%-26s %s\n' "$p" "$(grep -c 'CONFIG_KSU_SUSFS' $p)"
+          done
+          echo "=== 关键符号必须都在 ==="
+          grep -q 'susfs_get_non_sus_mnt_id_from_mnt' fs/namespace.c || { echo "::error::namespace helper missing"; exit 1; }
+          grep -q 'susfs_is_inode_sus_path' fs/namei.c || { echo "::error::namei hook missing"; exit 1; }
+          grep -q 'ksu_handle_sys_reboot' kernel/reboot.c || { echo "::error::reboot hook missing"; exit 1; }
+          grep -q 'ksu_handle_sys_read' fs/read_write.c || { echo "::error::read hook missing"; exit 1; }
+          grep -q 'susfs.o' fs/Makefile || { echo "::error::susfs.o not registered"; exit 1; }
+          echo "=== all markers OK ==="
+
+      - name: Enable config
+        run: |
+          set -eo pipefail
+          cd kernel-source
+          cat >> arch/arm64/configs/${KERNEL_CONFIG} <<'EOF'
+
+          # ---- KernelSU (SukiSU-Nova builtin, 4.19) ----
+          CONFIG_KSU=y
+          CONFIG_KSU_DEBUG=n
+          CONFIG_KPM=n
+          CONFIG_THREAD_INFO_IN_TASK=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_OVERLAY_FS_METACOPY=y
+
+          # ---- SUSFS v2 (全部 default y，这里显式写一遍便于核对) ----
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          # stage1 没改 block/ioprio.c，显式关掉，避免出现「开了但不生效」
+          # CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER is not set
+          EOF
+
+      - name: Configure + validate
+        run: |
+          set -eo pipefail
+          export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
+          cd kernel-source
+          make ARCH=arm64 O=../out \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
+            ${KERNEL_CONFIG}
+
+          echo "=== .config 关键项 ==="
+          grep -E '^CONFIG_(KSU|THREAD_INFO_IN_TASK|OVERLAY_FS|KALLSYMS)' ../out/.config | head -30
+          grep -q '^CONFIG_KSU=y' ../out/.config || { echo "::error::CONFIG_KSU not set"; exit 1; }
+          grep -q '^CONFIG_KSU_SUSFS=y' ../out/.config || { echo "::error::CONFIG_KSU_SUSFS not set"; exit 1; }
+          grep -q '^CONFIG_THREAD_INFO_IN_TASK=y' ../out/.config || { echo "::error::THREAD_INFO_IN_TASK not set"; exit 1; }
+          grep -q '^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' ../out/.config && echo "(注意：PRIORITY_UID_FILTER 仍开着)" || echo "PRIORITY_UID_FILTER: off"
+
+      - name: Build kernel
+        run: |
+          # 必须 pipefail：make | tee 会把 tee 的 0 当成结果
+          set -eo pipefail
+          export KBUILD_BUILD_USER="hiahia"
+          export KBUILD_BUILD_HOST="workbuddy"
+          export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
+          cd kernel-source
+          make -j$(nproc --all) ARCH=arm64 O=../out \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
+            2>&1 | tee ../build.log
+          test -f ../out/vmlinux || { echo "::error::make 返回成功但 out/vmlinux 不存在"; exit 1; }
+
+      # 只在失败时跑：把真正的错误段落打出来，否则日志尾部只有 Error 2
+      - name: Build diagnostics (on failure only)
+        if: failure()
+        run: |
+          set +e
+          echo "########## build.log 行数 ##########"
+          wc -l build.log
+          echo "########## 所有 error 行 ##########"
+          grep -nE '(: error:|fatal error:|undefined reference|ld: )' build.log | head -60
+          echo "########## 第一个 error 前后 25 行 ##########"
+          FIRST=$(grep -nE '(: error:|fatal error:|undefined reference|ld: )' build.log | head -1 | cut -d: -f1)
+          if [ -n "$FIRST" ]; then
+            S=$((FIRST>25 ? FIRST-25 : 1))
+            sed -n "${S},$((FIRST+25))p" build.log
+          else
+            echo "(没有 error 关键字，打印最后 100 行)"
+            tail -100 build.log
+          fi
+          echo "########## Error 1/2 位置 ##########"
+          grep -nE 'Error [12]' build.log | tail -20
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Verify KSU + SUSFS actually built
+        run: |
+          set -eo pipefail
+          echo "=== KSU 目标文件 ==="
+          ls -l out/drivers/kernelsu/*.o | head -10
+          test -f out/drivers/kernelsu/ksu_main.o || { echo "::error::ksu_main.o 没编出来"; exit 1; }
+          test -f out/fs/susfs.o || { echo "::error::fs/susfs.o 没编出来"; exit 1; }
+          echo "=== vmlinux 里的痕迹 ==="
+          strings out/vmlinux | grep -m5 -iE 'KernelSU|SukiSU' || true
+          strings out/vmlinux | grep -m5 'susfs' || true
+          echo "=== KSU 版本串 ==="
+          strings out/vmlinux | grep -m3 -E 'v3\.[0-9]+\.[0-9]+' || true
+          echo "OK"
+
+      - name: Package AnyKernel3
+        run: |
+          set -eo pipefail
+          git clone --depth=1 -b "${ANYKERNEL_SOURCE_BRANCH}" "${ANYKERNEL_SOURCE}" AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/.github AnyKernel3/LICENSE AnyKernel3/README.md
+          for f in Image.gz-dtb Image-dtb Image.gz Image; do
+            if [ -f "out/arch/arm64/boot/$f" ]; then
+              cp "out/arch/arm64/boot/$f" AnyKernel3/"$f"
+              echo "kernel: $f"
+              break
+            fi
+          done
+          [ -f out/arch/arm64/boot/dtbo.img ] && cp out/arch/arm64/boot/dtbo.img AnyKernel3/dtbo.img || true
+          ls -l AnyKernel3/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: AnyKernel3_nio_susfs_v2
+          path: AnyKernel3/*
