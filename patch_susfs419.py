@@ -1182,6 +1182,13 @@ rep("fs/exec.c",
     "\tstruct files_struct *displaced;\n\tint retval;\n\n"
     "\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);\n\n",
     "#ifdef CONFIG_KSU_SUSFS\n"
+    "/* preinit 在本构建里不可用：KSU 的 Makefile 只有在\n"
+    " * $(objtree)/usr/include/linux/unistd.h 存在时才编 preinit/preinit.o，\n"
+    " * 而 KSU_NO_PREINIT 又由 !defined(KSU_CAN_USE_JUMP_LABEL) 恒成立（该宏全树未定义）。\n"
+    " * fs/exec.c 看不到 KSU 的头，所以这里显式定义，避免引用到不存在的符号。 */\n"
+    "#ifndef KSU_NO_PREINIT\n"
+    "#define KSU_NO_PREINIT\n"
+    "#endif\n"
     "extern bool ksu_su_compat_enabled;\n"
     "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,\n"
     "\t\t\tvoid *envp, int *flags);\n"
