@@ -1062,6 +1062,22 @@ rep("fs/stat.c",
 
 
 # ---------------------------------------------------------------- fs/statfs.c
+# 这两个 wrapper 是 fs/susfs.c 自己 extern 引用的（susfs_mark_inode_sus_kstat 里用），
+# 跟我的钩子无关，所以必须永远生成，不受 SUSFS_SKIP 影响。
+ALWAYS_ON = [
+    ("fs/statfs.c",
+     "\treturn retval;\n}\n\nint vfs_statfs(const struct path *path, struct kstatfs *buf)\n",
+     "\treturn retval;\n}\n\n"
+     "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+     "/* fs/susfs.c 会 extern 这两个函数，必须存在 */\n"
+     "int statfs_by_dentry_wrapper(struct dentry *dentry, struct kstatfs *buf)\n{\n"
+     "\treturn statfs_by_dentry(dentry, buf);\n}\n\n"
+     "int calculate_f_flags_wrapper(struct vfsmount *mnt)\n{\n"
+     "\treturn calculate_f_flags(mnt);\n}\n"
+     "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n\n"
+     "int vfs_statfs(const struct path *path, struct kstatfs *buf)\n",
+     "statfs.wrappers", 1),
+]
 rep("fs/statfs.c",
     "#include <linux/compat.h>\n#include \"internal.h\"\n",
     "#include <linux/compat.h>\n"
@@ -1081,10 +1097,6 @@ rep("fs/statfs.c",
     "\terror = statfs_by_dentry(path->dentry, buf);\n"
     "\tif (!error)\n\t\tbuf->f_flags = calculate_f_flags(path->mnt);\n\treturn error;\n}\n",
     "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
-    "int statfs_by_dentry_wrapper(struct dentry *dentry, struct kstatfs *buf)\n{\n"
-    "\treturn statfs_by_dentry(dentry, buf);\n}\n\n"
-    "int calculate_f_flags_wrapper(struct vfsmount *mnt)\n{\n"
-    "\treturn calculate_f_flags(mnt);\n}\n\n"
     "static int susfs_statfs_by_dentry(struct dentry *dentry, struct vfsmount *mnt,\n"
     "\t\t\t\t  struct kstatfs *buf, bool *is_fuse)\n{\n"
     "\tint retval;\n\n"
@@ -1441,15 +1453,16 @@ def check_comment_safety(tag, text):
 
 
 EDITS = [e for e in EDITS if not _is_skipped(e[3])]
+# ALWAYS_ON 必须排在前面：它的锚点是原始文本，
+# 而 statfs.vfs_statfs 钩子会把同一区域改掉，排在后面就匹配不上了。
+EDITS = ALWAYS_ON + EDITS
 # APPENDS 只有 fs/Makefile 的 susfs.o 注册，必须永远保留：
 # 少了它 fs/susfs.o 不参与编译，KSU 的 dispatch.c 会引用不到 susfs_* 符号，链接直接失败。
 # 所以二分开关不影响 APPENDS。
 if SKIP_ALL or _is_skipped("ns.sus_alloc"):
     NS_POST = []
-if SKIP_ALL or _is_skipped("ns.tail"):
-    NS_SKIP_TAIL = True
-else:
-    NS_SKIP_TAIL = False
+# namespace 尾部两个 helper 同样是 fs/susfs.c extern 引用的，必须永远生成
+NS_SKIP_TAIL = False
 
 
 def run():
