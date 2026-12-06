@@ -147,11 +147,10 @@ SUSPATH_EXTERN = ("#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
 
 
 # ---------------------------------------------------------------- fs/Makefile
-rep("fs/Makefile",
-    "obj-y :=\topen.o read_write.o file_table.o super.o \\\n",
-    "obj-y :=\topen.o read_write.o file_table.o super.o \\\n"
-    "obj-$(CONFIG_KSU_SUSFS) += susfs.o\n",
-    "makefile")
+# 注意：fs/Makefile 开头是 obj-y := ... \ 的多行续行语句，
+# 插在第一行后面会把续行打断（make: recipe commences before first target）。
+# 所以这里不插中间，直接整行追加到文件末尾。
+APPENDS = [("fs/Makefile", "obj-$(CONFIG_KSU_SUSFS) += susfs.o\n")]
 
 
 # ---------------------------------------------------------------- fs/readdir.c
@@ -1344,7 +1343,9 @@ EDITS = [e for e in EDITS if e[3] not in _skip]
 
 def run():
     texts = {}
-    for p in FILES:
+    for p in FILES + [a[0] for a in APPENDS]:
+        if p in texts:
+            continue
         if not os.path.exists(p):
             FAILED.append("%s: 文件不存在" % p)
             continue
@@ -1368,6 +1369,20 @@ def run():
         s = s.replace(anchor, repl, count)
         texts[path] = s
         print("  ok  %s" % tag)
+
+    # 整行追加型（Makefile 这类续行敏感的文件只能这么干）
+    for path, line in APPENDS:
+        if path not in texts:
+            continue
+        s = texts[path]
+        if line.strip() in s:
+            print("  ok  append %s (already present)" % path)
+            continue
+        if not s.endswith("\n"):
+            s += "\n"
+        s += "\n" + line
+        texts[path] = s
+        print("  ok  append %s" % path)
 
     if FAILED:
         print("\n==== 失败 %d 处，未写盘 ====" % len(FAILED))
