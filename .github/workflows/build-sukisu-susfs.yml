@@ -1,4 +1,4 @@
-name: Build Kernel (SukiSU-Ultra + SUSFS) for nio 4.19
+name: Build Kernel (SukiSU-Nova) for nio 4.19
 
 # 路线：SukiSU-Ultra builtin 分支（SUSFS 已内建，支持非 GKI）
 # 放到 .github/workflows/ 下，Actions 手动触发。config.env 不用改。
@@ -9,9 +9,17 @@ on:
   workflow_dispatch:
     inputs:
       sukisu_ref:
-        description: "SukiSU-Ultra 分支/标签（留空=自动探测）"
+        description: "SukiSU-Nova 分支（留空=自动探测，命中 builtin）"
         required: false
         default: ""
+      enable_susfs:
+        description: "是否集成 SUSFS（4.19 上 SUSFS 只有 v1.5.5，与 Nova 3.0 的 v2 API 不兼容，默认 false）"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 env:
   KERNEL_SOURCE: "https://github.com/Aessd/kernel_motorola_sm8250.git"
@@ -19,7 +27,8 @@ env:
   KERNEL_CONFIG: "nio_defconfig"
   ANYKERNEL_SOURCE: "https://github.com/osm0sis/AnyKernel3.git"
   ANYKERNEL_SOURCE_BRANCH: "master"
-  SUKISU_REPO: "https://github.com/SukiSU-Ultra/SukiSU-Ultra.git"
+  SUKISU_REPO: "https://github.com/SukiSU-Nova/SukiSU-Nova.git"
+  ENABLE_SUSFS: "${{ github.event.inputs.enable_susfs }}"
 
 jobs:
   build-kernel:
@@ -46,7 +55,7 @@ jobs:
           git clone --depth=1 -b "${KERNEL_SOURCE_BRANCH}" "${KERNEL_SOURCE}" kernel-source
 
       # SukiSU 必须放在 kernel-source 内部，否则 drivers/kernelsu -> ../KernelSU/kernel 悬空
-      - name: Clone SukiSU-Ultra into kernel-source
+      - name: Clone SukiSU-Nova into kernel-source
         run: |
           set -e
           REF="${{ github.event.inputs.sukisu_ref }}"
@@ -119,6 +128,7 @@ jobs:
       #   overlayfs/readdir.c、notify/fdinfo.c → 跳过（本内核不开 SUS_OVERLAYFS，
       #                                           fdinfo 依赖的 inotify_mark_user_mask 4.19 没有）
       - name: Integrate SUSFS core (susfs.c + headers + hooks + reject fix)
+        if: ${{ github.event.inputs.enable_susfs == 'true' }}
         run: |
           set -e
           git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git susfs-src
@@ -147,17 +157,40 @@ jobs:
           grep -c 'susfs_sus_ino_for_filldir64' fs/readdir.c
           grep -n 'susfs' fs/Makefile || true
 
+      - name: Patch driver for 4.19 (KPM off)
+        run: |
+          set -e
+          cd kernel-source
+          # KPM 子系统只支持 5.10+（kernel_compat.h 的注释也这么写，
+          # 但实际门槛写成了 4.4），4.19 上它的 kpm.c 会用两参数 access_ok，
+          # arm64 4.19 的 access_ok 是三参数宏 → 必炸。直接把开关宏删掉。
+          sed -i '/^#define KSU_CAN_USE_KPM$/d' drivers/kernelsu/kernel_compat.h
+          echo "--- KSU_CAN_USE_KPM 已移除（KPM 不再参与编译）---"
+          grep -c 'KSU_CAN_USE_KPM' drivers/kernelsu/kernel_compat.h || true
+          grep -n 'KSU_CAN_USE_CPU_SPOOF' drivers/kernelsu/kernel_compat.h | head -3
+
       - name: Enable config
         run: |
           set -e
           cd kernel-source
-          # builtin 分支没有 KSU_MANUAL_HOOK；KSU_SUSFS 依赖 THREAD_INFO_IN_TASK
+          # builtin 分支没有 KSU_MANUAL_HOOK；SUSFS 依赖 THREAD_INFO_IN_TASK
           cat >> arch/arm64/configs/${KERNEL_CONFIG} <<'EOF'
 
-          # ---- KernelSU (SukiSU-Ultra builtin) ----
+          # ---- KernelSU (SukiSU-Nova builtin) ----
           CONFIG_KSU=y
           CONFIG_KSU_DEBUG=n
           CONFIG_KPM=n
+
+          # ---- 4.19 required ----
+          CONFIG_THREAD_INFO_IN_TASK=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_OVERLAY_FS_METACOPY=y
+          EOF
+
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            cat >> arch/arm64/configs/${KERNEL_CONFIG} <<'EOF'
 
           # ---- SUSFS ----
           CONFIG_KSU_SUSFS=y
@@ -170,14 +203,11 @@ jobs:
           CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SUSFS_SUS_MAP=y
-
-          # ---- 4.19 required ----
-          CONFIG_THREAD_INFO_IN_TASK=y
-          CONFIG_KALLSYMS=y
-          CONFIG_KALLSYMS_ALL=y
-          CONFIG_OVERLAY_FS=y
-          CONFIG_OVERLAY_FS_METACOPY=y
           EOF
+            echo "SUSFS: enabled"
+          else
+            echo "SUSFS: disabled (Nova 3.0 需要 SUSFS v2 API，4.19 只有 v1.5.5)"
+          fi
 
       - name: Configure + validate
         run: |
@@ -195,11 +225,20 @@ jobs:
           grep -E '^CONFIG_THREAD_INFO_IN_TASK' ../out/.config || true
           grep -E '^CONFIG_OVERLAY_FS' ../out/.config || true
           grep -q '^CONFIG_KSU=y' ../out/.config || { echo "::error::CONFIG_KSU not set"; exit 1; }
-          grep -q '^CONFIG_KSU_SUSFS=y' ../out/.config || { echo "::error::CONFIG_KSU_SUSFS not set (check THREAD_INFO_IN_TASK)"; exit 1; }
           grep -q '^CONFIG_THREAD_INFO_IN_TASK=y' ../out/.config || { echo "::error::THREAD_INFO_IN_TASK not set"; exit 1; }
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            grep -q '^CONFIG_KSU_SUSFS=y' ../out/.config || { echo "::error::CONFIG_KSU_SUSFS not set"; exit 1; }
+          else
+            grep -q '^CONFIG_KSU_SUSFS=y' ../out/.config && { echo "::error::SUSFS 未请求却出现在 .config"; exit 1; }
+            echo "SUSFS 未启用，符合预期"
+          fi
 
       - name: Build kernel
+        shell: bash
         run: |
+          # 关键：GHA 默认 shell 是 bash -e（没有 pipefail），
+          # make | tee 会把 tee 的 0 当成结果，导致编译失败却被判成功。
+          set -eo pipefail
           export KBUILD_BUILD_USER="hiahia"
           export KBUILD_BUILD_HOST="workbuddy"
           export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
@@ -211,6 +250,8 @@ jobs:
             CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- \
             CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi- \
             2>&1 | tee ../build.log
+          # 双保险：make 返回 0 但没有产物，同样判失败
+          test -f ../out/vmlinux || { echo "::error::make 返回成功但 out/vmlinux 不存在"; exit 1; }
 
       # 只在编译失败时执行：把真正的错误段落抓出来（默认日志尾部看不到）
       - name: Build diagnostics (on failure only)
@@ -244,6 +285,7 @@ jobs:
       # builtin 分支是原生实现，可能没有 SUSFS_VERSION 字符串，
       # 所以用「对象文件 + 字符串痕迹」双路判定，避免误报
       - name: Verify SUSFS actually built
+        if: ${{ github.event.inputs.enable_susfs == 'true' }}
         run: |
           set -e
           echo "=== 1) fs/susfs.o（最硬的证据）==="
@@ -257,6 +299,19 @@ jobs:
           echo "susfs related strings: $CNT"
           [ "$CNT" -ge 3 ] || { echo "::error::vmlinux 里几乎没有 SUSFS 痕迹"; exit 1; }
           echo "OK: SUSFS built in"
+
+      - name: Verify KSU driver actually built (no SUSFS mode)
+        if: ${{ github.event.inputs.enable_susfs != 'true' }}
+        run: |
+          set -e
+          echo "=== kernelsu 目标文件 ==="
+          ls -l out/drivers/kernelsu/*.o | head -10
+          test -f out/drivers/kernelsu/ksu_main.o || { echo "::error::ksu_main.o 没编出来"; exit 1; }
+          echo "=== vmlinux 里的 KSU 痕迹 ==="
+          strings out/vmlinux | grep -m5 -iE 'KernelSU|SukiSU|ksu_'
+          echo "=== KSU 版本字符串 ==="
+          strings out/vmlinux | grep -m3 -E 'v3\.[0-9]+\.[0-9]+'
+          echo "OK: KSU driver built in"
 
       - name: Package AnyKernel3
         run: |
