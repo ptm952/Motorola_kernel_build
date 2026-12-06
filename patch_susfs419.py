@@ -38,6 +38,35 @@ DRY = "--check" in sys.argv
 # ============================================================================
 # 0. fs/susfs.c / drivers/kernelsu 的 4.19 编译兼容
 # ============================================================================
+def compat_susfs_def_h():
+    """susfs_def.h 的内联函数用到 current_uid() / test_thread_flag()，
+    但它自己只 include 了 bits/bitops/bitmap/string。
+    在 fs/proc_namespace.c 这类文件里它是第一个被 include 的 SUSFS 头，
+    此时 <linux/cred.h> / <linux/sched.h> 还没进来 -> current_uid 未声明。
+    直接把这两个头补进 susfs_def.h，所有包含它的文件都受益。"""
+    D = "include/linux/susfs_def.h"
+    if not os.path.exists(D):
+        print("[core 4] susfs_def.h not found, skip")
+        return
+    d = io.open(D, encoding="utf-8").read()
+    if "#include <linux/cred.h>" in d:
+        print("[core 4] susfs_def.h already patched")
+        return
+    anchor = "#include <linux/string.h>"
+    if anchor not in d:
+        print("[core 4] !! susfs_def.h 里找不到 <linux/string.h>，未补头文件")
+        return
+    d = d.replace(anchor,
+                  anchor + "\n"
+                  "/* 4.19 兼容：内联函数要用 current_uid() / test_thread_flag()，\n"
+                  " * 钩子里要用 static_branch_likely() / struct static_key_* */\n"
+                  "#include <linux/cred.h>\n"
+                  "#include <linux/sched.h>\n"
+                  "#include <linux/jump_label.h>", 1)
+    io.open(D, "w", encoding="utf-8").write(d)
+    print("[core 4] susfs_def.h: 补上 <linux/cred.h> + <linux/sched.h>")
+
+
 def compat_susfs_core():
     C = "fs/susfs.c"
     if not os.path.exists(C):
@@ -1449,6 +1478,7 @@ def run():
 
 if __name__ == "__main__":
     if not DRY:
+        compat_susfs_def_h()
         compat_susfs_core()
         # namespace.c 的两个全局 helper 追加到文件尾
         ep = "fs/namespace.c"
