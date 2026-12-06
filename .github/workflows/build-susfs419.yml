@@ -202,12 +202,20 @@ jobs:
           MK="make ARCH=arm64 O=../out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-"
           $MK prepare 2>&1 | tail -3
           $MK init/version.o 2>&1 | tail -3 || true
-          # 必须先编 SELinux：它会生成 security/selinux/flask.h，
-          # 而 drivers/kernelsu/ksu_main.c 通过 security.h 间接 include 它。
-          # 4.19 的 SELinux 是单模块 selinux.o（ss/ 无独立 Makefile），
-          # 编它会把 avc/hooks/selinuxfs/services/status 全部作为依赖编出来。
-          echo "=== 先编 SELinux（生成 flask.h + 校验 stage2 钩子）==="
-          $MK security/selinux/selinux.o 2>&1 | tee ../preflight.log
+          # 先生成 flask.h：flask.h 是 kbuild 显式目标，ksu_main.c 通过
+          # security.h 间接 include 它，必须先于批量单编生成。
+          echo "=== 先生成 flask.h ==="
+          $MK security/selinux/flask.h 2>&1 | tee ../preflight.log
+          ls -l ../out/security/selinux/flask.h || { echo "::error::flask.h 未生成"; exit 1; }
+          # 再单编 SELinux 钩子。注意用平铺路径（不带 ss/ 前缀）：
+          # 4.19 的 ss/ 不是独立 kbuild 目录，security/selinux/ss/services.o
+          # 会因缺少 ss/Makefile 失败；平铺路径 avc/hooks/selinuxfs 已验证可行。
+          echo "=== 单编 SELinux stage2 钩子 ==="
+          $MK -j$(nproc --all) \
+            security/selinux/avc.o security/selinux/hooks.o \
+            security/selinux/selinuxfs.o \
+            security/selinux/services.o security/selinux/status.o \
+            2>&1 | tee -a ../preflight.log
           echo "=== 再单编其余被改文件（含 stage1 fs/kernel + stage2 ioprio/input + ksu）==="
           # 全量落盘（不 tail），否则第一个真正的 error 会被截掉看不见
           $MK -j$(nproc --all) \
