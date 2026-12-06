@@ -179,6 +179,26 @@ jobs:
           grep -q '^CONFIG_THREAD_INFO_IN_TASK=y' ../out/.config || { echo "::error::THREAD_INFO_IN_TASK not set"; exit 1; }
           grep -q '^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' ../out/.config && echo "(注意：PRIORITY_UID_FILTER 仍开着)" || echo "PRIORITY_UID_FILTER: off"
 
+      # 单编我们改过的文件：1~2 分钟就能暴露所有钩子错误，
+      # 不用等 40 分钟全量编译。顺序：先 prepare 生成 generated 头，再单编 .o
+      - name: Preflight - compile only the patched files
+        run: |
+          set -eo pipefail
+          export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
+          cd kernel-source
+          MK="make ARCH=arm64 O=../out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-"
+          $MK prepare 2>&1 | tail -3
+          $MK init/version.o 2>&1 | tail -3 || true
+          $MK security/selinux/ 2>&1 | tail -3 || true
+          echo "=== 单编 18 个被改文件 + susfs/ksu ==="
+          $MK -j$(nproc --all) \
+            fs/susfs.o fs/readdir.o fs/namei.o fs/namespace.o fs/stat.o fs/statfs.o \
+            fs/open.o fs/exec.o fs/read_write.o fs/proc/fd.o fs/proc/task_mmu.o \
+            fs/proc/base.o fs/proc_namespace.o fs/proc/cmdline.o mm/memory.o \
+            kernel/sys.o kernel/kallsyms.o kernel/reboot.o \
+            drivers/kernelsu/ksu_main.o 2>&1 | tail -40
+          echo "=== preflight OK ==="
+
       - name: Build kernel
         run: |
           # 必须 pipefail：make | tee 会把 tee 的 0 当成结果
@@ -214,6 +234,24 @@ jobs:
           fi
           echo "########## Error 1/2 位置 ##########"
           grep -nE 'Error [12]' build.log | tail -20
+
+      - name: Save applied diff
+        if: always()
+        run: |
+          set +e
+          cd kernel-source
+          git status --porcelain > ../applied.diff 2>&1
+          git diff >> ../applied.diff 2>&1
+          cd ..
+          wc -l applied.diff
+
+      - name: Upload applied diff
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: applied-diff
+          path: applied.diff
+          if-no-files-found: ignore
 
       - name: Upload build log
         if: always()
