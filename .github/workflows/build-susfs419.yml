@@ -170,8 +170,8 @@ jobs:
           CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SUSFS_SUS_MAP=y
-          # stage1 没改 block/ioprio.c，显式关掉，避免出现「开了但不生效」
-          # CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER is not set
+          # stage2：ioprio 优先级 uid 过滤（已适配 block/ioprio.c）
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
           EOF
 
       - name: Configure + validate
@@ -190,7 +190,7 @@ jobs:
           grep -q '^CONFIG_KSU=y' ../out/.config || { echo "::error::CONFIG_KSU not set"; exit 1; }
           grep -q '^CONFIG_KSU_SUSFS=y' ../out/.config || { echo "::error::CONFIG_KSU_SUSFS not set"; exit 1; }
           grep -q '^CONFIG_THREAD_INFO_IN_TASK=y' ../out/.config || { echo "::error::THREAD_INFO_IN_TASK not set"; exit 1; }
-          grep -q '^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' ../out/.config && echo "(注意：PRIORITY_UID_FILTER 仍开着)" || echo "PRIORITY_UID_FILTER: off"
+          grep -q '^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y' ../out/.config && echo "PRIORITY_UID_FILTER: on (stage2)" || { echo "::error::PRIORITY_UID_FILTER 未生效"; exit 1; }
 
       # 单编我们改过的文件：1~2 分钟就能暴露所有钩子错误，
       # 不用等 40 分钟全量编译。顺序：先 prepare 生成 generated 头，再单编 .o
@@ -202,14 +202,17 @@ jobs:
           MK="make ARCH=arm64 O=../out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$GITHUB_WORKSPACE/aarch64-linux-android-4.9/bin/aarch64-linux-android- CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-"
           $MK prepare 2>&1 | tail -3
           $MK init/version.o 2>&1 | tail -3 || true
-          $MK security/selinux/ 2>&1 | tail -3 || true
-          echo "=== 单编 18 个被改文件 + susfs/ksu ==="
+          echo "=== 单编 25 个被改文件（含 stage2 SELinux/ioprio/input）+ susfs/ksu ==="
           # 全量落盘（不 tail），否则第一个真正的 error 会被截掉看不见
           $MK -j$(nproc --all) \
             fs/susfs.o fs/readdir.o fs/namei.o fs/namespace.o fs/stat.o fs/statfs.o \
             fs/open.o fs/exec.o fs/read_write.o fs/proc/fd.o fs/proc/task_mmu.o \
             fs/proc/base.o fs/proc_namespace.o fs/proc/cmdline.o mm/memory.o \
             kernel/sys.o kernel/kallsyms.o kernel/reboot.o \
+            block/ioprio.o drivers/input/input.o \
+            security/selinux/avc.o security/selinux/hooks.o \
+            security/selinux/selinuxfs.o security/selinux/ss/services.o \
+            security/selinux/ss/status.o \
             drivers/kernelsu/ksu_main.o 2>&1 | tee ../preflight.log
           echo "=== preflight OK ==="
 
