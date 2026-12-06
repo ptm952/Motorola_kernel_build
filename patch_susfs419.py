@@ -145,6 +145,83 @@ static int susfs_handle_sdcard_event_legacy(struct fsnotify_group *group,
     else:
         print("[core 2] already patched")
 
+    # 3) 4.19 兼容：priority uid filter 的 domain 切换导致内核 panic
+    # 上游在 susfs_set_priority_uid_filter() 里调用 susfs_switch_to_ksu_domain()
+    # 用 commit_creds() 把调用进程切到 u:r:ksu:s0，再 filp_open() 读
+    # /data/system/packages.list 解析包名→uid。4.19 上 commit_creds 切 SELinux
+    # domain 会让后续内核路径检查 cred 时 panic（实测 bootreason=kernel_panic）。
+    # 修法：不切 domain（orig_cred=NULL，restore 对 NULL 是 no-op），
+    # 并去掉 filp_open 的 O_NOATIME（该标志要求文件所有者/CAP_FOWNER，
+    # 正是上游需要切 domain 的原因）。ksud 本身是 root，能直接读该文件。
+    if "4.19 compat: domain switch disabled" not in src:
+        # 上游有 4 处通过 commit_creds() 切到 u:r:ksu:s0 的 domain 切换，
+        # 4.19 上这会让后续内核路径检查 cred 时 panic（实测 bootreason=kernel_panic）。
+        # 修法：把 switch 函数改成"只保存 cred、不 commit 切换"，
+        # restore 函数改成 abort_creds（释放保存的 cred，不提交）——
+        # 这样所有 4 个调用点的 `if (!orig_cred)` 逻辑保持不变、
+        # 返回非 NULL 表示成功，但完全不触碰当前进程的 SELinux domain。
+        old_switch = (
+            "static struct cred *susfs_switch_to_ksu_domain(void) {\n"
+            "\tstruct cred *orig_cred = NULL;\n"
+            "\tstruct cred *cred = NULL;\n"
+        )
+        new_switch = (
+            "/* 4.19 compat: domain switch disabled, only snapshot creds */\n"
+            "static struct cred *susfs_switch_to_ksu_domain(void) {\n"
+            "\tstruct cred *orig_cred = prepare_creds();\n"
+            "\tif (!orig_cred)\n"
+            "\t\treturn NULL;\n"
+            "\treturn orig_cred; /* never commit_creds on 4.19 */\n"
+            "}\n"
+            "\n"
+            "#if 0 /* 4.19: original switch body disabled */\n"
+            "static struct cred *susfs_switch_to_ksu_domain_orig(void) {\n"
+            "\tstruct cred *orig_cred = NULL;\n"
+            "\tstruct cred *cred = NULL;\n"
+        )
+        n1 = src.count(old_switch)
+        if n1 == 1:
+            src = src.replace(old_switch, new_switch, 1)
+            # 关闭原函数体的结尾：在原来的 `return orig_cred; }` 后补 #endif
+            # 用紧随其后的注释块作为锚点
+            marker = ("\treturn orig_cred;\n}\n\n"
+                      "/*\n"
+                      " * Restores the original credentials that were saved by")
+            repl = ("\treturn orig_cred;\n}\n"
+                    "#endif /* 4.19: original switch body disabled */\n\n"
+                    "/*\n"
+                    " * Restores the original credentials that were saved by")
+            if marker in src:
+                src = src.replace(marker, repl, 1)
+            else:
+                print("[core 3] !! switch 结尾锚点未找到")
+            # restore 改成 abort_creds：不 commit，只释放快照
+            old_restore = ("static void susfs_restore_creds(struct cred *orig_cred) {\n"
+                           "\tif (!orig_cred)\n"
+                           "\t\treturn;\n\n"
+                           "\tcommit_creds(orig_cred);\n"
+                           "}")
+            new_restore = ("static void susfs_restore_creds(struct cred *orig_cred) {\n"
+                           "\t/* 4.19 compat: never commit_creds, just release snapshot */\n"
+                           "\tif (orig_cred)\n"
+                           "\t\tabort_creds(orig_cred);\n"
+                           "}")
+            n3 = src.count(old_restore)
+            if n3 == 1:
+                src = src.replace(old_restore, new_restore, 1)
+            else:
+                print("[core 3] !! restore 锚点异常 n=%d" % n3)
+            # 去掉 O_NOATIME（它需要 CAP_FOWNER，正是切 domain 的原因）
+            n2 = src.count('filp_open("/data/system/packages.list", O_RDONLY | O_NOATIME, 0)')
+            src = src.replace(
+                'filp_open("/data/system/packages.list", O_RDONLY | O_NOATIME, 0)',
+                'filp_open("/data/system/packages.list", O_RDONLY, 0)')
+            print("[core 3] domain switch disabled + %d O_NOATIME removed" % n2)
+        else:
+            print("[core 3] !! switch 锚点异常 n=%d" % n1)
+    else:
+        print("[core 3] domain switch already disabled")
+
     if src != orig:
         io.open(C, "w", encoding="utf-8").write(src)
         print("[core] fs/susfs.c written")
