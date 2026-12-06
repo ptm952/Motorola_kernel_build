@@ -19,6 +19,11 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ubuntu:22.04
+    # 容器任务的默认 shell 是 /bin/sh（dash），不认识 -o pipefail，
+    # 统一改成 bash，否则每个用 pipefail 的步骤都会直接报 Illegal option
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Install deps
         run: |
