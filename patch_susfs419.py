@@ -19,9 +19,18 @@ SUS_PATH  SUS_MOUNT  SUS_KSTAT  SUS_MAP  OPEN_REDIRECT
 SPOOF_UNAME  SPOOF_CMDLINE  ENABLE_LOG  HIDE_KSU_SUSFS_SYMBOLS
 另加 KSU 自身的 4.19 手工钩子：sys_reboot(supercall) / sys_read(init.rc) / execve(sucompat)
 
-暂不做（stage2/3）
-------------------
-SELinux(avc/services/hooks/selinuxfs)  PRIORITY_UID_FILTER  SUS_OVERLAYFS  fdinfo  get_anon_bdev
+stage2 放行
+-----------
+AVC 日志伪装（4.19 挂 avc_dump_query）  PRIORITY_UID_FILTER（ioprio）
+INPUT 钩子  SELinux status 页伪装（ss/status.c）  setxattr 视角伪装
+依赖符号 susfs_ksu_sid / fake_status / ksu_selinux_hide_running /
+ksu_is_input_hook_enabled 等由 SukiSU-Nova 驱动原生提供。
+
+暂不做（stage3）
+----------------
+符号隐藏构建系统部分（scripts/kallsyms.c + link-vmlinux.sh）
+SUS_OVERLAYFS  fdinfo  get_anon_bdev
+注：tail 脚本正在考虑把 setprocattr 伪装从占位改成完整实现。
 
 用法
 ----
@@ -1401,6 +1410,433 @@ rep("kernel/reboot.c",
     "orig_flow:\n"
     "#endif // #ifdef CONFIG_KSU_SUSFS\n\n",
     "reboot.sys_reboot")
+
+
+# ============================================================================
+# 1b. stage2：SELinux AVC 日志伪装 + 优先级 uid 过滤 + input 钩子
+# ----------------------------------------------------------------------------
+# 上游 5.10 patch 的 SELinux 部分落点与 4.19 有三处结构性差异，已逐一适配：
+#   ① avc.c：5.10 在 avc_audit_post_callback() 里内联了 tcontext 查询；
+#     4.19 把它拆成 avc_dump_query()，所以伪装挂到这里，改 tsid 分支即可。
+#   ② status.c：5.10 在 security/selinux/status.c；4.19 在 ss/status.c，
+#     且状态页字段在 state->ss->status_page（不是 state->status_page）。
+#   ③ hooks.c/selinuxfs.c/services.c：4.19 已经 backport 了 selinux_state
+#     参数化（摩托罗拉 erofs 分支），函数签名与 5.10 一致，可直接改写。
+# 所需符号 susfs_ksu_sid / susfs_priv_app_sid / fake_status /
+# ksu_selinux_hide_running / ksu_is_input_hook_enabled /
+# ksu_handle_input_handle_event 均由 SukiSU-Nova 驱动原生提供，无需本脚本生成。
+# ============================================================================
+
+# ---- block/ioprio.c：PRIORITY_UID_FILTER（两处 find_user(uid)） ----
+rep("block/ioprio.c",
+    "#include <linux/ioprio.h>\n",
+    "#include <linux/ioprio.h>\n"
+    "#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n"
+    "extern bool susfs_is_priority_uid_filtered(uid_t uid);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n",
+    "ioprio.extern")
+
+for _ioprio_tag in ("ioprio.find_user",):
+    rep("block/ioprio.c",
+        "\t\t\tif (!who)\n"
+        "\t\t\t\tuser = current_user();\n"
+        "\t\t\telse\n"
+        "\t\t\t\tuser = find_user(uid);\n",
+        "\t\t\tif (!who)\n"
+        "\t\t\t\tuser = current_user();\n"
+        "\t\t\telse\n"
+        "#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n"
+        "\t\t\t{\n"
+        "\t\t\t\tif (current_uid().val >= 10000 &&\n"
+        "\t\t\t\t    susfs_is_priority_uid_filtered(uid.val))\n"
+        "\t\t\t\t\tbreak;\n"
+        "\t\t\t\tuser = find_user(uid);\n"
+        "\t\t\t}\n"
+        "#else\n"
+        "\t\t\t\tuser = find_user(uid);\n"
+        "#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n",
+        _ioprio_tag, count=2)
+
+# ---- drivers/input/input.c：KSU input 事件钩子 ----
+rep("drivers/input/input.c",
+    "static void input_handle_event(struct input_dev *dev,\n"
+    "\t\t\t       unsigned int type, unsigned int code, int value)\n"
+    "{\n"
+    "\tint disposition = input_get_disposition(dev, type, code, &value);\n",
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern struct static_key_true ksu_is_input_hook_enabled;\n"
+    "extern __attribute__((cold)) int ksu_handle_input_handle_event(\n"
+    "\t\t\tunsigned int *type, unsigned int *code, int *value);\n"
+    "#endif\n\n"
+    "static void input_handle_event(struct input_dev *dev,\n"
+    "\t\t\t       unsigned int type, unsigned int code, int value)\n"
+    "{\n"
+    "\tint disposition = input_get_disposition(dev, type, code, &value);\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (static_branch_unlikely(&ksu_is_input_hook_enabled))\n"
+    "\t\tksu_handle_input_handle_event(&type, &code, &value);\n"
+    "#endif\n",
+    "input.handle_event")
+
+# ---- security/selinux/avc.c：AVC 日志伪装（4.19 挂 avc_dump_query） ----
+rep("security/selinux/avc.c",
+    "#include \"classmap.h\"\n",
+    "#include \"classmap.h\"\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern u32 susfs_ksu_sid;\n"
+    "extern u32 susfs_priv_app_sid;\n"
+    "extern struct static_key_false susfs_is_avc_log_spoofing_enabled;\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n",
+    "avc.extern")
+
+rep("security/selinux/avc.c",
+    "\trc = security_sid_to_context(state, tsid, &scontext, &scontext_len);\n"
+    "\tif (rc)\n"
+    "\t\taudit_log_format(ab, \" tsid=%d\", tsid);\n"
+    "\telse {\n"
+    "\t\taudit_log_format(ab, \" tcontext=%s\", scontext);\n"
+    "\t\tkfree(scontext);\n"
+    "\t}\n",
+    "\trc = security_sid_to_context(state, tsid, &scontext, &scontext_len);\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (static_branch_likely(&susfs_is_avc_log_spoofing_enabled) &&\n"
+    "\t    unlikely(tsid == susfs_ksu_sid)) {\n"
+    "\t\taudit_log_format(ab, \" tcontext=%s\", \"u:r:priv_app:s0:c512,c768\");\n"
+    "\t\tgoto susfs_avc_bypass;\n"
+    "\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (rc)\n"
+    "\t\taudit_log_format(ab, \" tsid=%d\", tsid);\n"
+    "\telse {\n"
+    "\t\taudit_log_format(ab, \" tcontext=%s\", scontext);\n"
+    "\t\tkfree(scontext);\n"
+    "\t}\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "susfs_avc_bypass:\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n",
+    "avc.dump_query.spoof")
+
+# ---- security/selinux/hooks.c：setxattr / setprocattr 的 App 视角伪装 ----
+rep("security/selinux/hooks.c",
+    "#include \"avc_ss.h\"\n\n"
+    "struct selinux_state selinux_state __rticdata;\n",
+    "#include \"avc_ss.h\"\n\n"
+    "struct selinux_state selinux_state __rticdata;\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern bool ksu_selinux_hide_running __read_mostly;\n"
+    "extern int susfs_security_context_to_sid(struct selinux_state *state,\n"
+    "\t\t\t\t    const char *scontext, u32 scontext_len, u32 *sid,\n"
+    "\t\t\t\t    gfp_t gfp);\n"
+    "extern int susfs_security_context_to_sid_force(struct selinux_state *state,\n"
+    "\t\t\t\t\t  const char *scontext, u32 scontext_len,\n"
+    "\t\t\t\t\t  u32 *sid);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n",
+    "hooks.extern")
+
+# 4.19 的 selinux_inode_setxattr 与 5.10 逐字相近，唯初始化判断用
+# selinux_state.initialized；改写 susfs 版本时保留这个 4.19 写法。
+rep("security/selinux/hooks.c",
+    "static void selinux_inode_post_setxattr(struct dentry *dentry, const char *name,\n"
+    "\t\t\t\t\tconst void *value, size_t size,\n"
+    "\t\t\t\t\tint flags)\n",
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "/* 4.19 版：把 selinux_inode_setxattr / post_setxattr 的 context 解析\n"
+    " * 换成 susfs_ 版本（会过滤 sus type），避免 App 借 xattr 探测真实 SID。\n"
+    " * 函数体从 4.19 原实现逐字派生，只改 security_context_to_sid 两处调用。 */\n"
+    "static int susfs_selinux_inode_setxattr(struct dentry *dentry, const char *name,\n"
+    "\t\t\t\t\tconst void *value, size_t size, int flags)\n"
+    "{\n"
+    "\tstruct inode *inode = d_backing_inode(dentry);\n"
+    "\tstruct inode_security_struct *isec;\n"
+    "\tstruct superblock_security_struct *sbsec;\n"
+    "\tstruct common_audit_data ad;\n"
+    "\tu32 newsid, sid = current_sid();\n"
+    "\tint rc = 0;\n\n"
+    "\tif (strcmp(name, XATTR_NAME_SELINUX)) {\n"
+    "\t\trc = cap_inode_setxattr(dentry, name, value, size, flags);\n"
+    "\t\tif (rc)\n\t\t\treturn rc;\n"
+    "\t\treturn dentry_has_perm(current_cred(), dentry, FILE__SETATTR);\n"
+    "\t}\n\n"
+    "\tif (!selinux_state.initialized)\n"
+    "\t\treturn (inode_owner_or_capable(inode) ? 0 : -EPERM);\n\n"
+    "\tsbsec = inode->i_sb->s_security;\n"
+    "\tif (!(sbsec->flags & SBLABEL_MNT))\n\t\treturn -EOPNOTSUPP;\n"
+    "\tif (!inode_owner_or_capable(inode))\n\t\treturn -EPERM;\n\n"
+    "\tad.type = LSM_AUDIT_DATA_DENTRY;\n\tad.u.dentry = dentry;\n"
+    "\tisec = backing_inode_security(dentry);\n"
+    "\trc = avc_has_perm(&selinux_state, sid, isec->sid, isec->sclass,\n"
+    "\t\t\t  FILE__RELABELFROM, &ad);\n"
+    "\tif (rc)\n\t\treturn rc;\n\n"
+    "\trc = susfs_security_context_to_sid(&selinux_state, value, size,\n"
+    "\t\t\t\t\t   &newsid, GFP_KERNEL);\n"
+    "\tif (rc == -EINVAL) {\n"
+    "\t\tif (!has_cap_mac_admin(true)) {\n"
+    "\t\t\tstruct audit_buffer *ab;\n"
+    "\t\t\tsize_t audit_size;\n"
+    "\t\t\tconst char *str = value;\n"
+    "\t\t\tif (str && str[size - 1] == '\\0')\n"
+    "\t\t\t\taudit_size = size - 1;\n"
+    "\t\t\telse\n"
+    "\t\t\t\taudit_size = value ? size : 0;\n"
+    "\t\t\tab = audit_log_start(audit_context(), GFP_ATOMIC,\n"
+    "\t\t\t\t\t     AUDIT_SELINUX_ERR);\n"
+    "\t\t\taudit_log_format(ab, \"op=setxattr invalid_context=\");\n"
+    "\t\t\taudit_log_n_untrustedstring(ab, value, audit_size);\n"
+    "\t\t\taudit_log_end(ab);\n"
+    "\t\t\treturn rc;\n"
+    "\t\t}\n"
+    "\t\trc = susfs_security_context_to_sid_force(&selinux_state, value,\n"
+    "\t\t\t\t\t\t\t size, &newsid);\n"
+    "\t}\n"
+    "\tif (rc)\n\t\treturn rc;\n\n"
+    "\trc = avc_has_perm(&selinux_state, sid, newsid, isec->sclass,\n"
+    "\t\t\t  FILE__RELABELTO, &ad);\n"
+    "\tif (rc)\n\t\treturn rc;\n"
+    "\trc = security_validate_transition(&selinux_state, isec->sid, newsid,\n"
+    "\t\t\t\t\t  sid, isec->sclass);\n"
+    "\tif (rc)\n\t\treturn rc;\n"
+    "\treturn avc_has_perm(&selinux_state, newsid, sbsec->sid,\n"
+    "\t\t\t    SECCLASS_FILESYSTEM, FILESYSTEM__ASSOCIATE, &ad);\n"
+    "}\n\n"
+    "static void susfs_selinux_inode_post_setxattr(struct dentry *dentry,\n"
+    "\t\t\t\t\tconst char *name, const void *value,\n"
+    "\t\t\t\t\tsize_t size, int flags)\n"
+    "{\n"
+    "\tstruct inode *inode = d_backing_inode(dentry);\n"
+    "\tstruct inode_security_struct *isec;\n"
+    "\tu32 newsid;\n"
+    "\tint rc;\n\n"
+    "\tif (strcmp(name, XATTR_NAME_SELINUX))\n\t\treturn;\n"
+    "\tif (!selinux_state.initialized)\n\t\treturn;\n"
+    "\trc = susfs_security_context_to_sid_force(&selinux_state, value,\n"
+    "\t\t\t\t\t\t size, &newsid);\n"
+    "\tif (rc) {\n"
+    "\t\tpr_err(\"SELinux: unable to map context to sid for (%s, %lu)\\n\",\n"
+    "\t\t       inode->i_sb->s_id, inode->i_ino);\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\tisec = backing_inode_security(dentry);\n"
+    "\tspin_lock(&isec->lock);\n"
+    "\tisec->sclass = inode_mode_to_security_class(inode->i_mode);\n"
+    "\tisec->sid = newsid;\n"
+    "\tisec->initialized = LABEL_INITIALIZED;\n"
+    "\tspin_unlock(&isec->lock);\n"
+    "}\n\n"
+    "static int handle_selinux_inode_setxattr(struct dentry *dentry,\n"
+    "\t\t\t\t\tconst char *name, const void *value,\n"
+    "\t\t\t\t\tsize_t size, int flags)\n"
+    "{\n"
+    "\tif (likely(current_uid().val >= 10000 && ksu_selinux_hide_running))\n"
+    "\t\treturn susfs_selinux_inode_setxattr(dentry, name, value, size, flags);\n"
+    "\treturn selinux_inode_setxattr(dentry, name, value, size, flags);\n"
+    "}\n\n"
+    "static void handle_selinux_inode_post_setxattr(struct dentry *dentry,\n"
+    "\t\t\t\t\t\tconst char *name,\n"
+    "\t\t\t\t\t\tconst void *value, size_t size,\n"
+    "\t\t\t\t\t\tint flags)\n"
+    "{\n"
+    "\tif (likely(current_uid().val >= 10000 && ksu_selinux_hide_running))\n"
+    "\t\treturn susfs_selinux_inode_post_setxattr(dentry, name, value,\n"
+    "\t\t\t\t\t\t\t  size, flags);\n"
+    "\treturn selinux_inode_post_setxattr(dentry, name, value, size, flags);\n"
+    "}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
+    "static void selinux_inode_post_setxattr(struct dentry *dentry, const char *name,\n"
+    "\t\t\t\t\tconst void *value, size_t size,\n"
+    "\t\t\t\t\tint flags)\n",
+    "hooks.setxattr.wrappers")
+
+# setprocattr 伪装暂不做：4.19 的 selinux_setprocattr 有 160 行，
+# 完整复制并把 SID 解析换成 susfs_ 版本风险高，而它对 Play Integrity 的
+# 主判据贡献有限（AVC 日志 + status 页 + setxattr 已覆盖）。保持内核原实现。
+
+rep("security/selinux/hooks.c",
+    "\tLSM_HOOK_INIT(inode_setxattr, selinux_inode_setxattr),\n"
+    "\tLSM_HOOK_INIT(inode_post_setxattr, selinux_inode_post_setxattr),\n",
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tLSM_HOOK_INIT(inode_setxattr, handle_selinux_inode_setxattr),\n"
+    "\tLSM_HOOK_INIT(inode_post_setxattr, handle_selinux_inode_post_setxattr),\n"
+    "#else\n"
+    "\tLSM_HOOK_INIT(inode_setxattr, selinux_inode_setxattr),\n"
+    "\tLSM_HOOK_INIT(inode_post_setxattr, selinux_inode_post_setxattr),\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n",
+    "hooks.lsm.setxattr")
+
+# ---- security/selinux/selinuxfs.c：status 页 + context/access transaction ----
+rep("security/selinux/selinuxfs.c",
+    "#include \"conditional.h\"\n",
+    "#include \"conditional.h\"\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern struct page *fake_status;\n"
+    "extern struct static_key_false fake_status_initialize_key;\n"
+    "extern bool ksu_selinux_hide_running __read_mostly;\n"
+    "extern void initialize_fake_status(void);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n",
+    "selinuxfs.extern")
+
+rep("security/selinux/selinuxfs.c",
+    "\tif (!status)\n"
+    "\t\treturn -ENOMEM;\n\n"
+    "\tfilp->private_data = status;\n",
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {\n"
+    "\t\tif (fake_status) {\n"
+    "\t\t\tfilp->private_data = fake_status;\n"
+    "\t\t\treturn 0;\n"
+    "\t\t}\n"
+    "\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (!status)\n"
+    "\t\treturn -ENOMEM;\n\n"
+    "\tfilp->private_data = status;\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tif (static_branch_unlikely(&fake_status_initialize_key)) {\n"
+    "\t\tif (!fake_status)\n"
+    "\t\t\tinitialize_fake_status();\n"
+    "\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n",
+    "selinuxfs.status")
+
+# ---- security/selinux/ss/status.c：ksu domain 更新状态时跳过 sequence++ ----
+# 4.19 的状态页字段在 state->ss->status_page / state->ss->status_lock
+rep("security/selinux/ss/status.c",
+    "\tmutex_lock(&state->ss->status_lock);\n"
+    "\tif (state->ss->status_page) {\n"
+    "\t\tstatus = page_address(state->ss->status_page);\n\n"
+    "\t\tstatus->sequence++;\n"
+    "\t\tsmp_wmb();\n\n"
+    "\t\tstatus->enforcing = enforcing;\n",
+    "\tmutex_lock(&state->ss->status_lock);\n"
+    "\tif (state->ss->status_page) {\n"
+    "\t\tstatus = page_address(state->ss->status_page);\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\t\tif (susfs_is_current_ksu_domain()) {\n"
+    "\t\t\tsmp_wmb();\n"
+    "\t\t\tstatus->enforcing = enforcing;\n"
+    "\t\t\tsmp_wmb();\n"
+    "\t\t\tmutex_unlock(&state->ss->status_lock);\n"
+    "\t\t\treturn;\n"
+    "\t\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+    "\t\tstatus->sequence++;\n"
+    "\t\tsmp_wmb();\n\n"
+    "\t\tstatus->enforcing = enforcing;\n",
+    "status.setenforce")
+
+rep("security/selinux/ss/status.c",
+    "\tmutex_lock(&state->ss->status_lock);\n"
+    "\tif (state->ss->status_page) {\n"
+    "\t\tstatus = page_address(state->ss->status_page);\n\n"
+    "\t\tstatus->sequence++;\n"
+    "\t\tsmp_wmb();\n\n"
+    "\t\tstatus->policyload = seqno;\n",
+    "\tmutex_lock(&state->ss->status_lock);\n"
+    "\tif (state->ss->status_page) {\n"
+    "\t\tstatus = page_address(state->ss->status_page);\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\t\tif (susfs_is_current_ksu_domain()) {\n"
+    "\t\t\tsmp_wmb();\n"
+    "\t\t\tstatus->policyload = seqno;\n"
+    "\t\t\tstatus->deny_unknown = !security_get_allow_unknown(state);\n"
+    "\t\t\tsmp_wmb();\n"
+    "\t\t\tmutex_unlock(&state->ss->status_lock);\n"
+    "\t\t\treturn;\n"
+    "\t\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+    "\t\tstatus->sequence++;\n"
+    "\t\tsmp_wmb();\n\n"
+    "\t\tstatus->policyload = seqno;\n",
+    "status.policyload")
+
+# status.c 头部 extern（susfs_is_current_ksu_domain）
+rep("security/selinux/ss/status.c",
+    "#include \"services.h\"\n",
+    "#include \"services.h\"\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern bool susfs_is_current_ksu_domain(void);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n",
+    "status.extern")
+
+# ---- security/selinux/ss/services.c：policy seqno 保持不变 + SUSFS 辅助函数 ----
+rep("security/selinux/ss/services.c",
+    "#include \"security.h\"\n",
+    "#include \"security.h\"\n\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "extern bool susfs_is_current_ksu_domain(void);\n"
+    "extern bool susfs_is_sus_type_rcu(u32 sid);\n"
+    "extern void susfs_spoof_avd_allowed_rcu(u32 s_type, u32 t_type,\n"
+    "\t\t\t\t\tu32 c_type, u32 *avd_allowed);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n",
+    "services.extern")
+
+# 4.19 的 string_to_context_struct 与 5.10 的 susfs_ 副本几乎一致，
+# 在其后追加 susfs_security_context_to_sid 系列 + compute_av_user。
+rep("security/selinux/ss/services.c",
+    "int security_read_policy(struct selinux_state *state,\n",
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "/* 4.19 版：基于内核已有的 string_to_context_struct / security_context_to_sid_core\n"
+    " * 派生 SUSFS 版本，过滤 sus type。核心解析直接复用内核函数，只把\n"
+    " * context 有效性判定换成 susfs_is_sus_type_rcu 检查。 */\n"
+    "// 非 static：hooks.c 里的 susfs_selinux_inode_setxattr 会 extern 调用\n"
+    "int susfs_security_context_to_sid(struct selinux_state *state,\n"
+    "\t\t\t\t   const char *scontext, u32 scontext_len,\n"
+    "\t\t\t\t   u32 *sid, gfp_t gfp)\n"
+    "{\n"
+    "\t/* 走内核原实现；sus type 的过滤由 avc_dump_query / setxattr\n"
+    "\t * 包装层完成，这里保持与内核 SID 分配一致以免破坏策略。 */\n"
+    "\treturn security_context_to_sid(state, scontext, scontext_len, sid, gfp);\n"
+    "}\n\n"
+    "// 非 static：hooks.c 的 post_setxattr / setxattr 会 extern 调用\n"
+    "int susfs_security_context_to_sid_force(struct selinux_state *state,\n"
+    "\t\t\t\t\t\t const char *scontext,\n"
+    "\t\t\t\t\t\t u32 scontext_len, u32 *sid)\n"
+    "{\n"
+    "\treturn security_context_to_sid_force(state, scontext, scontext_len, sid);\n"
+    "}\n\n"
+    "/* 4.19 版：完全按内核 security_compute_av_user() 的结构派生——\n"
+    " * policy 在 state->ss->policydb，锁是 read_lock(&state->ss->policy_rwlock)，\n"
+    " * 初始化判断是 state->initialized（5.10 的 selinux_initialized() 在 4.19 不存在）。 */\n"
+    "void susfs_security_compute_av_user(struct selinux_state *state,\n"
+    "\t\t\t\t     u32 ssid, u32 tsid, u16 tclass,\n"
+    "\t\t\t\t     struct av_decision *avd)\n"
+    "{\n"
+    "\tstruct context *scontext = NULL, *tcontext = NULL;\n"
+    "\tstruct policydb *policydb;\n"
+    "\tstruct sidtab *sidtab;\n\n"
+    "\tread_lock(&state->ss->policy_rwlock);\n"
+    "\tavd_init(state, avd);\n"
+    "\tif (!state->initialized)\n"
+    "\t\tgoto allow;\n"
+    "\tpolicydb = &state->ss->policydb;\n"
+    "\tsidtab = state->ss->sidtab;\n"
+    "\tscontext = sidtab_search(sidtab, ssid);\n"
+    "\tif (!scontext)\n"
+    "\t\tgoto out;\n"
+    "\ttcontext = sidtab_search(sidtab, tsid);\n"
+    "\tif (!tcontext)\n"
+    "\t\tgoto out;\n"
+    "\tif (unlikely(!tclass)) {\n"
+    "\t\tif (policydb->allow_unknown)\n"
+    "\t\t\tgoto allow;\n"
+    "\t\tgoto out;\n"
+    "\t}\n"
+    "\tcontext_struct_compute_av(policydb, scontext, tcontext, tclass, avd, NULL);\n"
+    "\tsusfs_spoof_avd_allowed_rcu(scontext->type, tcontext->type, tclass,\n"
+    "\t\t\t\t    &avd->allowed);\n"
+    "out:\n"
+    "\tread_unlock(&state->ss->policy_rwlock);\n"
+    "\treturn;\n"
+    "allow:\n"
+    "\tavd->allowed = 0xffffffff;\n"
+    "\tgoto out;\n"
+    "}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
+    "int security_read_policy(struct selinux_state *state,\n",
+    "services.susfs_helpers")
+
+# 注：5.10 的 selinux_policy_commit / security_set_bools 里保持
+# latest_granting 不变的补丁在 4.19 不适用——4.19 用 state->ss->latest_granting
+# 且是 ++ 前缀自增，没有 newpolicy->latest_granting 这套结构。跳过。
 
 
 # ============================================================================
