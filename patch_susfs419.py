@@ -51,6 +51,77 @@ import sys
 DRY = "--check" in sys.argv
 
 # ============================================================================
+# 形态 A：cmdline 注入 priority UID 表（零用户态依赖）
+# 插在 fs/susfs.c 的 CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER 区块内，
+# 位置在任何设置器定义之前，位图静态变量已经声明在上面。
+# ============================================================================
+CMDLINE_PRIO_BLOCK = (
+    "/* 形态 A: susfs.priority_uids=a,b,c 自 cmdline 建表，不依赖任何用户态客户端 */\n"
+    "static void susfs_commit_priority_bitmap(const unsigned int *uids, unsigned int count)\n"
+    "{\n"
+    "\tstruct susfs_priority_uid_filter_bitmap *new_bitmap, *old_bitmap;\n"
+    "\tunsigned int i;\n"
+    "\n"
+    "\tif (!count || count > SUSFS_PRIORITY_UID_FILTER_MAX_UIDS)\n"
+    "\t\treturn;\n"
+    "\tnew_bitmap = kzalloc(sizeof(*new_bitmap), GFP_KERNEL);\n"
+    "\tif (!new_bitmap)\n"
+    "\t\treturn;\n"
+    "\tfor (i = 0; i < count; i++) {\n"
+    "\t\tunsigned int app_id = uids[i] % 100000;\n"
+    "\t\tif (app_id < SUSFS_UID_FILTER_MIN_UID || app_id > SUSFS_UID_FILTER_MAX_UID)\n"
+    "\t\t\tcontinue;\n"
+    "\t\tset_bit(app_id - SUSFS_UID_FILTER_MIN_UID, new_bitmap->bits);\n"
+    "\t}\n"
+    "\tmutex_lock(&susfs_mutex_lock_priority_uid_filter);\n"
+    "\told_bitmap = rcu_dereference_protected(priority_uid_filter_bitmap,\n"
+    "\t\t\tlockdep_is_held(&susfs_mutex_lock_priority_uid_filter));\n"
+    "\trcu_assign_pointer(priority_uid_filter_bitmap, new_bitmap);\n"
+    "\tmutex_unlock(&susfs_mutex_lock_priority_uid_filter);\n"
+    "\tsynchronize_rcu();\n"
+    "\tif (old_bitmap)\n"
+    "\t\tkfree(old_bitmap);\n"
+    "\tSUSFS_LOGI(\"priority UID filter from cmdline: %u entries\\n\", count);\n"
+    "}\n"
+    "\n"
+    "extern char *saved_command_line;\n"
+    "\n"
+    "static int __init susfs_priority_uids_init(void)\n"
+    "{\n"
+    "\tconst char *p;\n"
+    "\tunsigned int uids[SUSFS_PRIORITY_UID_FILTER_MAX_UIDS];\n"
+    "\tunsigned int n = 0;\n"
+    "\n"
+    "\tif (!saved_command_line)\n"
+    "\t\treturn 0;\n"
+    "\tp = strstr(saved_command_line, \"susfs.priority_uids=\");\n"
+    "\tif (!p)\n"
+    "\t\treturn 0;\n"
+    "\tp += strlen(\"susfs.priority_uids=\");\n"
+    "\twhile (*p && n < SUSFS_PRIORITY_UID_FILTER_MAX_UIDS) {\n"
+    "\t\tunsigned int v = 0;\n"
+    "\t\tbool any = false;\n"
+    "\t\twhile (*p >= '0' && *p <= '9') {\n"
+    "\t\t\tv = v * 10 + (unsigned int)(*p - '0');\n"
+    "\t\t\tp++;\n"
+    "\t\t\tany = true;\n"
+    "\t\t}\n"
+    "\t\tif (!any)\n"
+    "\t\t\tbreak;\n"
+    "\t\tuids[n++] = v;\n"
+    "\t\tif (*p != ',')\n"
+    "\t\t\tbreak;\n"
+    "\t\tp++;\n"
+    "\t}\n"
+    "\tif (n)\n"
+    "\t\tsusfs_commit_priority_bitmap(uids, n);\n"
+    "\treturn 0;\n"
+    "}\n"
+    "late_initcall(susfs_priority_uids_init);\n"
+    "\n"
+)
+
+# ============================================================================
 # 0. fs/susfs.c / drivers/kernelsu 的 4.19 编译兼容
 # ============================================================================
 def compat_susfs_def_h():
@@ -257,6 +328,22 @@ static int susfs_handle_sdcard_event_legacy(struct fsnotify_group *group,
             print("[core 3] UID-list setter installed; legacy parser/worker removed")
     else:
         print("[core 3] UID-only priority filter already installed")
+
+    # 3b) 形态 A：susfs.priority_uids=a,b,c 从内核 cmdline 直接建表。
+    #     位图在 late_initcall 里建好，之后任何用户态客户端都不需要存在。
+    #     注意不能用 __setup()：obsolete param 回调发生在 mm_init/slab 之前，
+    #     kzalloc 必然失败；late_initcall 时机安全，且 saved_command_line 已可用。
+    if "susfs.priority_uids=" not in src:
+        _anchor = "void susfs_set_priority_uid_filter(void __user **user_info) {"
+        _idx = src.find(_anchor)
+        if _idx < 0:
+            raise RuntimeError("priority setter anchor not found for cmdline injection")
+        _head = src.rfind("/* 4.19 compat", 0, _idx)
+        _ins = _head if _head > 0 else _idx
+        src = src[:_ins] + CMDLINE_PRIO_BLOCK + src[_ins:]
+        print("[core 3b] cmdline priority UID injection installed")
+    else:
+        print("[core 3b] cmdline priority UID injection already present")
 
     if "susfs_parse_priority_app_strings" in src:
         raise RuntimeError("legacy priority app-string parser reference remains in fs/susfs.c")
