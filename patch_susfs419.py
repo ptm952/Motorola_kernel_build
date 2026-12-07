@@ -109,6 +109,19 @@ def compat_susfs_core():
     if not os.path.exists(C):
         print("[!!] fs/susfs.c not found")
         return
+    # KernelSU is integrated by the workflow before this function runs; the
+    # package observer's old parser callback must be removed with the parser.
+    E = "drivers/kernelsu/manager/pkg_observer.c"
+    if os.path.exists(E):
+        event = io.open(E, encoding="utf-8").read()
+        event, removed = re.subn(
+            r"(?m)^\s*// Renew the priority uid bitmap filter\n\s*susfs_parse_priority_app_strings\(\);\n",
+            "", event, count=1)
+        if removed:
+            io.open(E, "w", encoding="utf-8").write(event)
+            print("[core 3] removed obsolete package-observer parser call")
+        elif "susfs_parse_priority_app_strings" in event:
+            raise RuntimeError("legacy priority parser call remains in pkg_observer.c")
     src = io.open(C, encoding="utf-8").read()
     orig = src
 
