@@ -82,6 +82,28 @@ def compat_susfs_def_h():
     print("[core 4] susfs_def.h: 补上 <linux/cred.h> + <linux/sched.h>")
 
 
+def _remove_c_function(source, signature):
+    """Remove one C function by balanced-brace scan; keep unrelated code intact."""
+    start = source.find(signature)
+    if start < 0:
+        return source
+    brace = source.find("{", start)
+    if brace < 0:
+        raise RuntimeError("function body not found: " + signature)
+    depth = 0
+    for pos in range(brace, len(source)):
+        if source[pos] == "{":
+            depth += 1
+        elif source[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                end = pos + 1
+                while end < len(source) and source[end] in "\\r\\n\\t ":
+                    end += 1
+                return source[:start] + source[end:]
+    raise RuntimeError("unbalanced function body: " + signature)
+
+
 def compat_susfs_core():
     C = "fs/susfs.c"
     if not os.path.exists(C):
@@ -145,83 +167,87 @@ static int susfs_handle_sdcard_event_legacy(struct fsnotify_group *group,
     else:
         print("[core 2] already patched")
 
-    # 3) 4.19 兼容：priority uid filter 的 domain 切换导致内核 panic
-    # 上游在 susfs_set_priority_uid_filter() 里调用 susfs_switch_to_ksu_domain()
-    # 用 commit_creds() 把调用进程切到 u:r:ksu:s0，再 filp_open() 读
-    # /data/system/packages.list 解析包名→uid。4.19 上 commit_creds 切 SELinux
-    # domain 会让后续内核路径检查 cred 时 panic（实测 bootreason=kernel_panic）。
-    # 修法：不切 domain（orig_cred=NULL，restore 对 NULL 是 no-op），
-    # 并去掉 filp_open 的 O_NOATIME（该标志要求文件所有者/CAP_FOWNER，
-    # 正是上游需要切 domain 的原因）。ksud 本身是 root，能直接读该文件。
-    if "4.19 compat: domain switch disabled" not in src:
-        # 上游有 4 处通过 commit_creds() 切到 u:r:ksu:s0 的 domain 切换，
-        # 4.19 上这会让后续内核路径检查 cred 时 panic（实测 bootreason=kernel_panic）。
-        # 修法：把 switch 函数改成"只保存 cred、不 commit 切换"，
-        # restore 函数改成 abort_creds（释放保存的 cred，不提交）——
-        # 这样所有 4 个调用点的 `if (!orig_cred)` 逻辑保持不变、
-        # 返回非 NULL 表示成功，但完全不触碰当前进程的 SELinux domain。
-        old_switch = (
-            "static struct cred *susfs_switch_to_ksu_domain(void) {\n"
-            "\tstruct cred *orig_cred = NULL;\n"
-            "\tstruct cred *cred = NULL;\n"
-        )
-        new_switch = (
-            "/* 4.19 compat: domain switch disabled, only snapshot creds */\n"
-            "static struct cred *susfs_switch_to_ksu_domain(void) {\n"
-            "\tstruct cred *orig_cred = prepare_creds();\n"
-            "\tif (!orig_cred)\n"
-            "\t\treturn NULL;\n"
-            "\treturn orig_cred; /* never commit_creds on 4.19 */\n"
-            "}\n"
-            "\n"
-            "#if 0 /* 4.19: original switch body disabled */\n"
-            "static struct cred *susfs_switch_to_ksu_domain_orig(void) {\n"
-            "\tstruct cred *orig_cred = NULL;\n"
-            "\tstruct cred *cred = NULL;\n"
-        )
-        n1 = src.count(old_switch)
-        if n1 == 1:
-            src = src.replace(old_switch, new_switch, 1)
-            # 关闭原函数体的结尾：在原来的 `return orig_cred; }` 后补 #endif
-            # 用紧随其后的注释块作为锚点
-            marker = ("\treturn orig_cred;\n}\n\n"
-                      "/*\n"
-                      " * Restores the original credentials that were saved by")
-            repl = ("\treturn orig_cred;\n}\n"
-                    "#endif /* 4.19: original switch body disabled */\n\n"
-                    "/*\n"
-                    " * Restores the original credentials that were saved by")
-            if marker in src:
-                src = src.replace(marker, repl, 1)
-            else:
-                print("[core 3] !! switch 结尾锚点未找到")
-            # restore 改成 abort_creds：不 commit，只释放快照
-            old_restore = ("static void susfs_restore_creds(struct cred *orig_cred) {\n"
-                           "\tif (!orig_cred)\n"
-                           "\t\treturn;\n\n"
-                           "\tcommit_creds(orig_cred);\n"
-                           "}")
-            new_restore = ("static void susfs_restore_creds(struct cred *orig_cred) {\n"
-                           "\t/* 4.19 compat: never commit_creds, just release snapshot */\n"
-                           "\tif (orig_cred)\n"
-                           "\t\tabort_creds(orig_cred);\n"
-                           "}")
-            n3 = src.count(old_restore)
-            if n3 == 1:
-                src = src.replace(old_restore, new_restore, 1)
-            else:
-                print("[core 3] !! restore 锚点异常 n=%d" % n3)
-            # 去掉 O_NOATIME（它需要 CAP_FOWNER，正是切 domain 的原因）
-            n2 = src.count('filp_open("/data/system/packages.list", O_RDONLY | O_NOATIME, 0)')
-            src = src.replace(
-                'filp_open("/data/system/packages.list", O_RDONLY | O_NOATIME, 0)',
-                'filp_open("/data/system/packages.list", O_RDONLY, 0)')
-            print("[core 3] domain switch disabled + %d O_NOATIME removed" % n2)
+    # 3) 4.19 compatibility: resolve package names in userspace and send a
+    # bounded UID array; kernel validates the full list and publishes atomically.
+    # Remove the legacy prototype even when the function body was replaced above.
+    src = re.sub(r"(?m)^\s*void susfs_parse_priority_app_strings\(void\);\s*\n", "", src)
+    if "4.19 compat: userspace-resolved UID list" not in src:
+        start = src.find("void susfs_set_priority_uid_filter(void __user **user_info) {")
+        parser_marker = "void susfs_parse_priority_app_strings(void) {"
+        parser_start = src.find(parser_marker, start)
+        parser_end = src.find("bool susfs_is_priority_uid_filtered(uid_t uid)", parser_start)
+        if start < 0 or parser_start < 0 or parser_end < 0:
+            print("[core 3] !! priority filter setter/parser boundaries not found")
         else:
-            print("[core 3] !! switch 锚点异常 n=%d" % n1)
+            end = parser_end
+            old_setter = src[start:end]
+            new_setter = (
+                "/* 4.19 compat: userspace-resolved UID list; publish only complete lists. */\n"
+                "void susfs_set_priority_uid_filter(void __user **user_info) {\n"
+                "\tstruct st_susfs_priority_uid_filter info = {0};\n"
+                "\tstruct susfs_priority_uid_filter_bitmap *new_bitmap, *old_bitmap;\n"
+                "\tunsigned int i;\n"
+                "\tint err = 0;\n"
+                "\n"
+                "\tif (copy_from_user(&info, (struct st_susfs_priority_uid_filter __user *)*user_info, sizeof(info))) {\n"
+                "\t\terr = -EFAULT;\n"
+                "\t\tgoto out;\n"
+                "\t}\n"
+                "\tif (info.count > SUSFS_PRIORITY_UID_FILTER_MAX_UIDS) {\n"
+                "\t\terr = -EINVAL;\n"
+                "\t\tgoto out;\n"
+                "\t}\n"
+                "\tnew_bitmap = kzalloc(sizeof(*new_bitmap), GFP_KERNEL);\n"
+                "\tif (!new_bitmap) {\n"
+                "\t\terr = -ENOMEM;\n"
+                "\t\tgoto out;\n"
+                "\t}\n"
+                "\tif (!info.count)\n"
+                "\t\tgoto publish;\n"
+                "\tfor (i = 0; i < info.count; i++) {\n"
+                "\t\tuid_t uid = info.uids[i] % 100000;\n"
+                "\t\tif (uid < SUSFS_UID_FILTER_MIN_UID || uid > SUSFS_UID_FILTER_MAX_UID) {\n"
+                "\t\t\terr = -EINVAL;\n"
+                "\t\t\tkfree(new_bitmap);\n"
+                "\t\t\tgoto out;\n"
+                "\t\t}\n"
+                "\t\tset_bit(uid - SUSFS_UID_FILTER_MIN_UID, new_bitmap->bits);\n"
+                "\t}\n"
+                "publish:\n"
+                "\tmutex_lock(&susfs_mutex_lock_priority_uid_filter);\n"
+                "\told_bitmap = rcu_dereference_protected(priority_uid_filter_bitmap,\n"
+                "\t\t\tlockdep_is_held(&susfs_mutex_lock_priority_uid_filter));\n"
+                "\trcu_assign_pointer(priority_uid_filter_bitmap, new_bitmap);\n"
+                "\tmutex_unlock(&susfs_mutex_lock_priority_uid_filter);\n"
+                "\tsynchronize_rcu();\n"
+                "\tif (old_bitmap)\n"
+                "\t\tkfree(old_bitmap);\n"
+                "out:\n"
+                "\tif (copy_to_user(&((struct st_susfs_priority_uid_filter __user *)*user_info)->err,\n"
+                "\t\t\t &err, sizeof(err)))\n"
+                "\t\terr = -EFAULT;\n"
+                "\tSUSFS_LOGI(\"CMD_SUSFS_SET_PRIORITY_UID_FILTER -> ret: %d\\n\", err);\n"
+                "}\n"
+            )
+            src = src[:start] + new_setter + src[end:]
+            for signature in (
+                    "static int susfs_priority_app_strings_worker(void *data)",
+                    "void susfs_parse_priority_app_strings(void)",
+                    "static int susfs_parse_priority_app_names(char *app_str, unsigned long *bits, bool skip_failed)",
+                    "static int susfs_resolve_priority_app_uid(const char *app_name, uid_t *uid)",
+                    "static bool susfs_is_valid_app_name(const char *app_name)"):
+                src = _remove_c_function(src, signature)
+            src = re.sub(r"(?m)^void susfs_parse_priority_app_strings\(void\);\s*\n", "", src, count=1)
+            src = re.sub(r"(?m)^\s*/\*\n \* The app package names of the apps that are currently filtered\..*?^static atomic_t susfs_priority_app_strings_running[^\n]*\n", "", src, count=1, flags=re.S)
+            src = re.sub(r"(?m)^\s*static char \*susfs_priority_app_strings = NULL;\s*\n", "", src, count=1)
+            print("[core 3] UID-list setter installed; legacy parser/worker removed")
     else:
-        print("[core 3] domain switch already disabled")
+        print("[core 3] UID-only priority filter already installed")
 
+    if "susfs_parse_priority_app_strings" in src:
+        raise RuntimeError("legacy priority app-string parser reference remains in fs/susfs.c")
+    if "info.app_strings" in src:
+        raise RuntimeError("legacy priority app_strings ABI remains in fs/susfs.c")
     if src != orig:
         io.open(C, "w", encoding="utf-8").write(src)
         print("[core] fs/susfs.c written")
