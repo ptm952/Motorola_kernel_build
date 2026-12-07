@@ -108,6 +108,13 @@ jobs:
           curl -fsSL -o fs/susfs.c                 "${SUSFS_BASE}/fs/susfs.c"
           curl -fsSL -o include/linux/susfs.h      "${SUSFS_BASE}/include/linux/susfs.h"
           curl -fsSL -o include/linux/susfs_def.h  "${SUSFS_BASE}/include/linux/susfs_def.h"
+          # Replace the upstream package-string ABI with the shared bounded UID-list ABI.
+          python3 -c 'from pathlib import Path; import re; p=Path("include/linux/susfs.h"); s=p.read_text(); pattern=r"struct st_susfs_priority_uid_filter \{.*?\n\};"; repl="/* Userspace-resolved UID list ABI; count=0 clears the filter. */\n#define SUSFS_PRIORITY_UID_FILTER_MAX_UIDS 256\nstruct st_susfs_priority_uid_filter {\n\tuid_t                                   uids[SUSFS_PRIORITY_UID_FILTER_MAX_UIDS];\n\tunsigned int                            count;\n\tint                                     err;\n};"; s,n=re.subn(pattern,repl,s,count=1,flags=re.S); assert n==1 and "app_strings[SUSFS_APP_STR_BUF_SIZE]" not in s, "priority UID filter ABI replacement failed"; p.write_text(s)'
+          python3 -c 'from pathlib import Path; import re; p=Path("include/linux/susfs.h"); s=p.read_text(); s,n=re.subn(r"(?m)^\s*void susfs_parse_priority_app_strings\(void\);\s*\n", "", s); assert n==1, "legacy priority parser declaration not found exactly once"; p.write_text(s)'
+          if grep -Eq 'susfs_parse_priority_app_strings|app_strings\\[SUSFS_APP_STR_BUF_SIZE\\]' include/linux/susfs.h; then
+            echo "::error::legacy priority-filter ABI remains in susfs.h"
+            exit 1
+          fi
           grep -m1 'SUSFS_VERSION' include/linux/susfs.h
           wc -l fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h
 
