@@ -114,9 +114,10 @@ def compat_susfs_core():
     E = "drivers/kernelsu/manager/pkg_observer.c"
     if os.path.exists(E):
         event = io.open(E, encoding="utf-8").read()
-        event, removed = re.subn(
-            r"(?m)^\s*// Renew the priority uid bitmap filter\n\s*susfs_parse_priority_app_strings\(\);\n",
-            "", event, count=1)
+        event_lines = event.splitlines(True)
+        event = "".join(line for line in event_lines
+                         if "susfs_parse_priority_app_strings();" not in line)
+        removed = len(event) != len("".join(event_lines))
         if removed:
             io.open(E, "w", encoding="utf-8").write(event)
             print("[core 3] removed obsolete package-observer parser call")
