@@ -91,6 +91,9 @@ jobs:
           set -eo pipefail
           cd kernel-source
           ln -sfn ../KernelSU/kernel drivers/kernelsu
+          # The package observer previously called the in-kernel package-name parser.
+          # Package-to-UID resolution now happens in userspace.
+          python3 -c 'from pathlib import Path; import re; p=Path("drivers/kernelsu/manager/pkg_observer.c"); s=p.read_text(); s,n=re.subn(r"(?m)^\\s*// Renew the priority uid bitmap filter\\n\\s*susfs_parse_priority_app_strings\\(\\);\\n", "", s, count=1); assert n==1 and "susfs_parse_priority_app_strings" not in s, "obsolete package observer parser call not removed"; p.write_text(s)'
           grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
@@ -98,6 +101,10 @@ jobs:
           sed -i 's|^#include <linux/static_call.h>$|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|' drivers/kernelsu/kernel_includes.h
           # KPM 只支持 5.10+，4.19 上 access_ok 是 3 参数宏，必须摘掉开关
           sed -i '/^#define KSU_CAN_USE_KPM$/d' drivers/kernelsu/kernel_compat.h
+          if grep -q 'susfs_parse_priority_app_strings' drivers/kernelsu/manager/pkg_observer.c; then
+            echo "::error::obsolete priority parser call remains in pkg_observer.c"
+            exit 1
+          fi
           echo "--- KSU integrated ---"
           grep -n 'KSU_CAN_USE_KPM' drivers/kernelsu/kernel_compat.h || echo "(KPM off)"
 
