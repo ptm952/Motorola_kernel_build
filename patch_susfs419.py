@@ -42,10 +42,29 @@ stage3 放行
   效果：/proc/kallsyms、oops 回溯、kallsyms 压缩表里都查不到这些名字；
         vmlinux 的 ELF 符号表与 System.map 不受影响（kallsyms 一致性检查照常通过）。
 
-暂不做
-------
-SUS_OVERLAYFS  fdinfo  get_anon_bdev
-注：tail 脚本正在考虑把 setprocattr 伪装从占位改成完整实现。
+stage4 放行（批 2：fdinfo 视角 + SUS_OVERLAYFS）
+-----------------------------------------------
+上游把这三块放在 5.10 的 fs 补丁里。这棵 Moto 4.19 树已经把 5.10 的 overlayfs
+反向移植进来（fs/overlayfs/overlayfs.h 里有 ovl_path_lowerdata，
+ovl_dir_open 用 ovl_dir_open_realfile，ovl_statfs 用 ofs->namelen），
+所以锚点能直接对上，差别只在 susfs 侧 API：
+
+  fdinfo      v1.x 靠 current->susfs_task_state + DEFAULT_SUS_MNT_ID 范围判断；
+               v2.4.0 改成按 (ino, dev) 查 SUS_KSTAT 哈希，并提供两个现成钩子：
+                 susfs_sus_kstat_spoof_proc_fd_seq_show()  -> fs/proc/fd.c
+                 susfs_sus_kstat_spoof_inotify_fdinfo()    -> fs/notify/fdinfo.c
+               两者在 fs/susfs.c 里非 static 但没有原型，故在调用方 extern 声明。
+  overlayfs   fs/overlayfs/{inode,super}.c 两处：有 lower 层时 getattr / statfs
+               改走 ovl_path_lowerdata()，让 overlay 上的文件报出下层 erofs/ext4
+               的 dev/ino/magic，而不是 overlay 自己的。
+               无 lower 层时 ovl_path_lowerdata() 把 path 清零，原流程照走。
+               注意 fs/overlayfs/readdir.c 故意不动：对目录来说 lowerdata 只是
+               「最底下一层 lower」，不是 data-only 层；把 type 伪造成
+               __OVL_PATH_UPPER 会让 ovl_iterate 只列上层，目录枚举直接坏掉。
+               这棵树的 Kconfig 里没有 CONFIG_KSU_SUSFS_SUS_OVERLAYFS，
+               所以用已有的 CONFIG_KSU_SUSFS_SUS_MOUNT 当开关。
+  statfs      SUS_MOUNT 下把 overlay 的 ro+relatime 一律翻成 noatime。
+  get_anon_bdev  4.19 本来就是 EXPORT_SYMBOL，这里只做存在性校验，缺了才补。
 
 用法
 ----
@@ -2492,6 +2511,354 @@ def stage3_symbol_hide():
     return rc
 
 
+# ============================================================================
+# stage4：fdinfo 视角伪装 + SUS_OVERLAYFS（批 2）
+#
+# 四处改动，全部按「锚点命中数必须等于期望值」硬断言，找不到就整体失败：
+#   1) fs/proc/fd.c          /proc/<pid>/fdinfo/<fd> 的 mnt_id 与 ino 走 SUS_KSTAT
+#   2) fs/notify/fdinfo.c    inotify / fanotify 的 ino、sdev 走 SUS_KSTAT
+#   3) fs/overlayfs/{inode,super}.c  getattr / statfs 优先走 lower 层
+#   4) fs/statfs.c           overlay 的 ro+relatime 翻成 noatime
+# 另加 fs/super.c 的 get_anon_bdev 导出校验（4.19 本来就有，缺了才补）。
+# readdir.c 不动，理由见文件头。
+# ============================================================================
+FD_C = "fs/proc/fd.c"
+NOTIFY_FDINFO_C = "fs/notify/fdinfo.c"
+OVL_INODE_C = "fs/overlayfs/inode.c"
+OVL_SUPER_C = "fs/overlayfs/super.c"
+S4_STATFS_C = "fs/statfs.c"
+S4_SUPER_C = "fs/super.c"
+
+FD_EXTERN = (
+    "\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "/* stage4：SUS_KSTAT 视角伪装，供 /proc/<pid>/fdinfo/<fd> 报 mnt_id 与 ino */\n"
+    "extern void susfs_sus_kstat_spoof_proc_fd_seq_show(int *out_target_mnt_id,\n"
+    "\t\t\t\t\t\t   unsigned long *out_target_ino,\n"
+    "\t\t\t\t\t\t   dev_t target_dev);\n"
+    "#endif\n"
+)
+
+FD_LOCALS = (
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "\tint susfs_mnt_id;\n"
+    "\tunsigned long susfs_ino;\n"
+    "#endif\n"
+)
+
+NOTIFY_EXTERN = (
+    "\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "/* stage4：inotify/fanotify fdinfo 的 ino/sdev 走 SUS_KSTAT 伪装值 */\n"
+    "extern void susfs_sus_kstat_spoof_inotify_fdinfo(unsigned long *out_target_ino,\n"
+    "\t\t\t\t\t\t  dev_t *out_target_dev);\n"
+    "#endif\n"
+)
+
+STATFS_OVERLAY_BLOCK = (
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\t/* susfs-stage4-statfs */\n"
+    "\t/* stage4：overlay 的 ro 分区若报出 relatime，统一翻成 noatime，\n"
+    "\t * 与 mountinfo 里其它 ro 分区的口径对齐。只在成功路径上改，\n"
+    "\t * error != 0 时 st 是未初始化值，不能碰。 */\n"
+    "\tif (!error && unlikely((st->f_flags & ST_RDONLY) &&\n"
+    "\t\t\t\t(st->f_flags & ST_RELATIME))) {\n"
+    "\t\tst->f_flags &= ~ST_RELATIME;\n"
+    "\t\tst->f_flags |= ST_NOATIME;\n"
+    "\t}\n"
+    "#endif\n"
+)
+
+
+def _s4_sub(s, pat, build, tag):
+    """正则锚点替换，命中数必须恰好 1 次，否则整体失败。"""
+    new, n = re.subn(pat, build, s)
+    if n != 1:
+        raise SystemExit("[%s] 锚点命中 %d 次（期望 1）" % (tag, n))
+    return new
+
+
+def _s4_insert(s, anchor, code, tag):
+    n = s.count(anchor)
+    if n != 1:
+        raise SystemExit("[%s] 锚点命中 %d 次（期望 1）: %s"
+                         % (tag, n, anchor.strip().splitlines()[0][:60]))
+    return s.replace(anchor, anchor + code, 1)
+
+
+def _s4_insert_before(s, anchor, code, tag):
+    """插到锚点之前。锚点必须恰好命中 1 次。"""
+    n = s.count(anchor)
+    if n != 1:
+        raise SystemExit("[%s] 锚点命中 %d 次（期望 1）: %s"
+                         % (tag, n, anchor.strip().splitlines()[0][:60]))
+    return s.replace(anchor, code + anchor, 1)
+
+
+def _s4_func_span(s, sig):
+    """按大括号平衡找函数体的 (start, end)。找不到返回 None。"""
+    i = s.find(sig)
+    if i < 0:
+        return None
+    b = s.find("{", i)
+    if b < 0:
+        return None
+    depth = 0
+    for j in range(b, len(s)):
+        if s[j] == "{":
+            depth += 1
+        elif s[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return (i, j + 1)
+    return None
+
+
+def _s4_patch_fd(s):
+    if "susfs_sus_kstat_spoof_proc_fd_seq_show" in s:
+        print("  ok  stage4.fd (already present)")
+        return s
+    # 锚点用函数定义行本身，不用 #include 行：include 块在各版本之间会漂，
+    # 而 seq_show 的定义行是稳定的，且插在它前面一定是文件作用域。
+    s = _s4_insert_before(s, "static int seq_show(struct seq_file *m, void *v)\n",
+                          FD_EXTERN, "stage4.fd.extern")
+    # 注意：`struct task_struct *task;` 在 proc_fd_link() 里也有，必须用 seq_show
+    # 独有的上下文锚定，否则命中 2 次直接失败。
+    s = _s4_insert(s, "\tstruct file *file = NULL;\n\tstruct task_struct *task;\n",
+                   FD_LOCALS, "stage4.fd.locals")
+
+    pat = (r'(?m)^([ \t]*)seq_printf\(m, "pos:\\t%lli\\nflags:\\t0%o\\nmnt_id:\\t%i\\n",\n'
+           r'[ \t]*\(long long\)file->f_pos, f_flags,\n'
+           r'[ \t]*real_mount\(file->f_path\.mnt\)->mnt_id\);')
+
+    def _b(m):
+        ind = m.group(1)
+        return (
+            "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+            + ind + "susfs_mnt_id = real_mount(file->f_path.mnt)->mnt_id;\n"
+            + ind + "susfs_ino = file_inode(file)->i_ino;\n"
+            + ind + "susfs_sus_kstat_spoof_proc_fd_seq_show(&susfs_mnt_id, &susfs_ino,\n"
+            + ind + "\t\t\t       file_inode(file)->i_sb->s_dev);\n"
+            + ind + 'seq_printf(m, "pos:\\t%lli\\nflags:\\t0%o\\nmnt_id:\\t%i\\n",\n'
+            + ind + "\t   (long long)file->f_pos, f_flags, susfs_mnt_id);\n"
+            "#else\n"
+            + m.group(0) + "\n"
+            "#endif"
+        )
+
+    s = _s4_sub(s, pat, _b, "stage4.fd.seq_show")
+    print("  ok  stage4.fd")
+    return s
+
+
+def _s4_patch_notify_fdinfo(s):
+    if "susfs_sus_kstat_spoof_inotify_fdinfo" in s:
+        print("  ok  stage4.fdinfo (already present)")
+        return s
+    s = _s4_insert_before(s,
+                          "static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n",
+                          NOTIFY_EXTERN, "stage4.fdinfo.extern")
+
+    pat_ino = (r'(?m)^([ \t]*)seq_printf\(m, "inotify wd:%x ino:%lx sdev:%x '
+               r'mask:%x ignored_mask:%x ",\n'
+               r'[ \t]*inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,\n'
+               r'[ \t]*mask, mark->ignored_mask\);')
+
+    def _b_ino(m):
+        ind = m.group(1)
+        return (
+            "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+            + ind + "{\n"
+            + ind + "\tunsigned long susfs_ino = inode->i_ino;\n"
+            + ind + "\tdev_t susfs_dev = inode->i_sb->s_dev;\n"
+            "\n"
+            + ind + "\tsusfs_sus_kstat_spoof_inotify_fdinfo(&susfs_ino, &susfs_dev);\n"
+            + ind + '\tseq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:%x ",\n'
+            + ind + "\t\t\t   inode_mark->wd, susfs_ino, susfs_dev,\n"
+            + ind + "\t\t\t   mask, mark->ignored_mask);\n"
+            + ind + "}\n"
+            "#else\n"
+            + m.group(0) + "\n"
+            "#endif"
+        )
+
+    s = _s4_sub(s, pat_ino, _b_ino, "stage4.fdinfo.inotify")
+
+    pat_fan = (r'(?m)^([ \t]*)seq_printf\(m, "fanotify ino:%lx sdev:%x mflags:%x '
+               r'mask:%x ignored_mask:%x ",\n'
+               r'[ \t]*inode->i_ino, inode->i_sb->s_dev, mflags, mark->mask,\n'
+               r'[ \t]*mark->ignored_mask\);')
+
+    def _b_fan(m):
+        ind = m.group(1)
+        return (
+            "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+            + ind + "{\n"
+            + ind + "\tunsigned long susfs_ino = inode->i_ino;\n"
+            + ind + "\tdev_t susfs_dev = inode->i_sb->s_dev;\n"
+            "\n"
+            + ind + "\tsusfs_sus_kstat_spoof_inotify_fdinfo(&susfs_ino, &susfs_dev);\n"
+            + ind + '\tseq_printf(m, "fanotify ino:%lx sdev:%x mflags:%x mask:%x ignored_mask:%x ",\n'
+            + ind + "\t\t\t   susfs_ino, susfs_dev, mflags, mark->mask,\n"
+            + ind + "\t\t   mark->ignored_mask);\n"
+            + ind + "}\n"
+            "#else\n"
+            + m.group(0) + "\n"
+            "#endif"
+        )
+
+    s = _s4_sub(s, pat_fan, _b_fan, "stage4.fdinfo.fanotify")
+    print("  ok  stage4.fdinfo")
+    return s
+
+
+OVL_GETATTR_ANCHOR = (
+    "\tmetacopy_blocks = ovl_is_metacopy_dentry(dentry);\n"
+    "\n"
+    "\ttype = ovl_path_real(dentry, &realpath);\n"
+)
+
+OVL_GETATTR_BLOCK = (
+    "\tmetacopy_blocks = ovl_is_metacopy_dentry(dentry);\n"
+    "\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+    "\t/* susfs-stage4-ovl-getattr */\n"
+    "\t/* stage4：overlay 上的文件优先按 data-only lower 层取属性，让 stat\n"
+    "\t * 报出底层 erofs/ext4 的 dev/ino，而不是 overlayfs 的 0:xx。\n"
+    "\t * 只有 upper、没有 lower 的新建文件仍走原路径。 */\n"
+    "\tovl_path_lowerdata(dentry, &realpath);\n"
+    "\tif (unlikely(!realpath.mnt || !realpath.dentry)) {\n"
+    "\t\ttype = ovl_path_real(dentry, &realpath);\n"
+    "\t} else {\n"
+    "\t\told_cred = ovl_override_creds(dentry->d_sb);\n"
+    "\t\terr = vfs_getattr(&realpath, stat, request_mask, flags);\n"
+    "\t\tgoto out;\n"
+    "\t}\n"
+    "#else\n"
+    "\ttype = ovl_path_real(dentry, &realpath);\n"
+    "#endif\n"
+)
+
+
+def _s4_patch_ovl_inode(s):
+    if "susfs-stage4-ovl-getattr" in s:
+        print("  ok  stage4.ovl_inode (already present)")
+        return s
+    if s.count(OVL_GETATTR_ANCHOR) != 1:
+        raise SystemExit("[stage4.ovl_inode] ovl_getattr 锚点命中 %d 次（期望 1）"
+                         % s.count(OVL_GETATTR_ANCHOR))
+    s = s.replace(OVL_GETATTR_ANCHOR, OVL_GETATTR_BLOCK, 1)
+    print("  ok  stage4.ovl_inode")
+    return s
+
+
+def _s4_patch_ovl_super(s):
+    if "susfs-stage4-ovl-statfs" in s:
+        print("  ok  stage4.ovl_super (already present)")
+        return s
+    a = "\tovl_path_real(root_dentry, &path);\n"
+    if s.count(a) != 1:
+        raise SystemExit("[stage4.ovl_super] ovl_statfs 锚点命中 %d 次（期望 1）"
+                         % s.count(a))
+    blk = (
+        "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+        "\t/* susfs-stage4-ovl-statfs */\n"
+        "\t/* stage4：statfs 走 data-only lower 层，magic/namelen 一并换成下层的，\n"
+        "\t * 避免 overlayfs 的 0x794c7630 / 255 露出来。 */\n"
+        "\tovl_path_lowerdata(root_dentry, &path);\n"
+        "\tif (unlikely(!path.mnt || !path.dentry)) {\n"
+        "\t" + a +
+        "\t} else {\n"
+        "\t\terr = vfs_statfs(&path, buf);\n"
+        "\t\tif (!err) {\n"
+        "\t\t\tbuf->f_namelen = 255;\n"
+        "\t\t\tbuf->f_type = path.dentry->d_sb->s_magic;\n"
+        "\t\t}\n"
+        "\t\treturn err;\n"
+        "\t}\n"
+        "#else\n"
+        + a +
+        "#endif\n"
+    )
+    s = s.replace(a, blk, 1)
+    print("  ok  stage4.ovl_super")
+    return s
+
+
+def _s4_patch_statfs(s):
+    if "susfs-stage4-statfs" in s:
+        print("  ok  stage4.statfs (already present)")
+        return s
+    for sig, tag in (
+            ("int user_statfs(const char __user *pathname, struct kstatfs *st)",
+             "stage4.statfs.user"),
+            ("int fd_statfs(int fd, struct kstatfs *st)", "stage4.statfs.fd")):
+        span = _s4_func_span(s, sig)
+        if not span:
+            raise SystemExit("[%s] 函数没找到" % tag)
+        a, b = span
+        k = s.rfind("\treturn error;", a, b)
+        if k < 0:
+            raise SystemExit("[%s] 函数体内找不到 return error;" % tag)
+        s = s[:k] + STATFS_OVERLAY_BLOCK + s[k:]
+        print("  ok  %s" % tag)
+    return s
+
+
+def _s4_patch_super_anon_bdev(s):
+    if "EXPORT_SYMBOL(get_anon_bdev)" in s:
+        print("  ok  stage4.anon_bdev (4.19 已导出，无需补)")
+        return s
+    span = _s4_func_span(s, "int get_anon_bdev(dev_t *p)")
+    if not span:
+        raise SystemExit("[stage4.anon_bdev] get_anon_bdev 没找到")
+    a, b = span
+    s = s[:b] + "\nEXPORT_SYMBOL(get_anon_bdev);" + s[b:]
+    print("  ok  stage4.anon_bdev (补上 EXPORT_SYMBOL)")
+    return s
+
+
+def stage4_fdinfo_overlay():
+    if _is_skipped("stage4"):
+        print("=== stage4: 被 SUSFS_SKIP 跳过 ===")
+        return 0
+    print("=== stage4: fdinfo 视角 + SUS_OVERLAYFS（批 2）===")
+    ovl_dir = os.path.isdir("fs/overlayfs")
+    rc = 0
+    jobs = (
+        (FD_C, _s4_patch_fd, True),
+        (NOTIFY_FDINFO_C, _s4_patch_notify_fdinfo, True),
+        (OVL_INODE_C, _s4_patch_ovl_inode, ovl_dir),
+        (OVL_SUPER_C, _s4_patch_ovl_super, ovl_dir),
+        (S4_STATFS_C, _s4_patch_statfs, True),
+        (S4_SUPER_C, _s4_patch_super_anon_bdev, True),
+    )
+    for path, fn, req in jobs:
+        if not os.path.exists(path):
+            if req:
+                print("  !! %s 不存在" % path)
+                rc = 1
+            else:
+                print("  -- %s 不存在（这棵树没开 overlayfs，跳过）" % path)
+            continue
+        src = io.open(path, encoding="utf-8", errors="surrogateescape").read()
+        try:
+            out = fn(src)
+        except SystemExit as e:
+            print("  %s" % e)
+            rc = 1
+            continue
+        if out == src:
+            continue
+        if DRY:
+            print("  [check] %s 锚点全部命中，未写盘" % path)
+        else:
+            io.open(path, "w", encoding="utf-8", errors="surrogateescape",
+                    newline="").write(out)
+            print("  written %s" % path)
+    return rc
+
+
 if __name__ == "__main__":
     if not DRY:
         compat_susfs_def_h()
@@ -2506,4 +2873,5 @@ if __name__ == "__main__":
                 print("  appended namespace.c helpers")
     rc = run()
     rc |= stage3_symbol_hide()
+    rc |= stage4_fdinfo_overlay()
     sys.exit(1 if rc else 0)
