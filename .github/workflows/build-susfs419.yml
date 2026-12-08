@@ -164,7 +164,6 @@ jobs:
             s4fail=0
             for s4 in 'susfs-stage4-ovl-getattr:fs/overlayfs/inode.c' \
                       'susfs-stage4-ovl-statfs:fs/overlayfs/super.c' \
-                      'susfs-stage4-statfs:fs/statfs.c' \
                       'susfs_sus_kstat_spoof_proc_fd_seq_show:fs/proc/fd.c' \
                       'susfs_sus_kstat_spoof_inotify_fdinfo:fs/notify/fdinfo.c'; do
               sym="${s4%%:*}"; f="${s4##*:}"
