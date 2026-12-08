@@ -157,6 +157,26 @@ jobs:
             sym="${m%%:*}"; f="${m##*:}"
             if grep -q "$sym" "$f"; then echo "  有  $sym ($f)"; else echo "  无  $sym ($f)  <- 被 SUSFS_SKIP 跳过"; fi
           done
+          echo "=== stage4 标记（fdinfo 视角 + SUS_OVERLAYFS）==="
+          if echo "${SUSFS_SKIP}" | grep -q 'stage4'; then
+            echo "  stage4 被 SUSFS_SKIP 跳过，不做标记校验"
+          else
+            s4fail=0
+            for s4 in 'susfs-stage4-ovl-getattr:fs/overlayfs/inode.c' \
+                      'susfs-stage4-ovl-statfs:fs/overlayfs/super.c' \
+                      'susfs-stage4-statfs:fs/statfs.c' \
+                      'susfs_sus_kstat_spoof_proc_fd_seq_show:fs/proc/fd.c' \
+                      'susfs_sus_kstat_spoof_inotify_fdinfo:fs/notify/fdinfo.c'; do
+              sym="${s4%%:*}"; f="${s4##*:}"
+              if grep -q "$sym" "$f"; then
+                echo "  有  $sym ($f)"
+              else
+                echo "::error::stage4 标记缺失 $sym ($f)"
+                s4fail=1
+              fi
+            done
+            exit $s4fail
+          fi
 
       - name: Enable config
         run: |
@@ -231,6 +251,7 @@ jobs:
             fs/susfs.o fs/readdir.o fs/namei.o fs/namespace.o fs/stat.o fs/statfs.o \
             fs/open.o fs/exec.o fs/read_write.o fs/proc/fd.o fs/proc/task_mmu.o \
             fs/proc/base.o fs/proc_namespace.o fs/proc/cmdline.o mm/memory.o \
+            fs/notify/fdinfo.o fs/overlayfs/inode.o fs/overlayfs/super.o \
             kernel/sys.o kernel/kallsyms.o kernel/reboot.o \
             block/ioprio.o drivers/input/input.o \
             drivers/kernelsu/ksu_main.o 2>&1 | tee -a ../preflight.log
@@ -251,7 +272,7 @@ jobs:
             sed -n "${S},$((L+15))p" preflight.log
           done
           echo "########## 我们改过的文件里出现的 warning ##########"
-          grep -nE 'warning:' preflight.log 2>/dev/null | grep -E 'namei|namespace|readdir|statfs|/stat\.c|open\.c|exec\.c|task_mmu|proc/fd|proc/base|proc_namespace|cmdline|memory\.c|kallsyms|reboot|sys\.c|susfs|kernelsu' | head -40
+          grep -nE 'warning:' preflight.log 2>/dev/null | grep -E 'namei|namespace|readdir|statfs|/stat\.c|open\.c|exec\.c|task_mmu|proc/fd|fdinfo|overlayfs|proc/base|proc_namespace|cmdline|memory\.c|kallsyms|reboot|sys\.c|susfs|kernelsu' | head -40
 
       - name: Upload preflight log
         if: always()
