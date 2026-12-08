@@ -2229,9 +2229,36 @@ def run():
 #   5) link-vmlinux.sh 的 kallsyms() 里按 CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS 追加。
 #
 # 过滤规则三档，命中任意一档即隐藏：
-#   前缀：susfs_ / ksu_ / __ksu_ / kernelsu / __kcfi_typeid_ / SUS_ / sus_ / sulog_ / volumedown_
-#   精确：KSU 内部那些没有前缀的静态函数与变量（cache_sid、do_grant_root ...）
-#   子串：名字里任意位置出现 susfs 或 kernelsu（兜底，防漏）
+#   一档 前缀（按命名族覆盖，族内新增成员自动生效，不用每轮补表）：
+#         susfs_ / __susfs_ / ksu_ / __ksu_ / kernelsu / __kcfi_typeid_ /
+#         SUS_ / sus_ / LH_ / sulog_ / volumedown_ / vol_detector /
+#         dynamic_manager / extension_ / feature_ / force_feature /
+#         force_extension / kernel_umount / kernel_adb_root / mount_hide_ /
+#         shell_su_adb_only_ / su_compat_ / su_path / sh_path /
+#         escape_to_root / escape_with_root / filenametr_ / handle_sepolicy /
+#         find_kernel_symbol / get_avtab / get_pkg_from_ / sdcard_cleanup_ /
+#         nuke_ext4_sysfs / priority_uid_filter / safe_mode_ / is_uid_ /
+#         default_root_profile / default_non_root_profile /
+#         do_get_ do_set_ do_new_ do_uid_ do_disable_ do_extension do_nuke_
+#         do_report_ do_persistent_ do_manage_ do_lookup_ do_grant_ do_check_
+#         do_add_try_umount do_add_rule / read_proxy / read_iter_proxy /
+#         fops_proxy / on_boot_completed / on_module_mounted /
+#         on_post_fs_data / lookup_symbol_variant
+#   二档 精确名（KSU/SUSFS 里既不共享前缀、名字又太短太通用，无法用前缀族的）：
+#         KERNEL_SU_RC / cfi_suffix / check_argv / disable_seccomp /
+#         fake_cmdline_or_bootconfig / fb_actor / fb_crown_by_signature /
+#         forced_values / fsnotify_ops / g_watch / get_sid / getenforce /
+#         get_user_arg_ptr / is_adbd / is_init / is_init_rc / is_manager_apk /
+#         is_zygote / mount_list / my_actor / my_uname / root_groups /
+#         setup_mount_ns / version_spoof / stop_input_hook / setenforce ...
+#   三档 子串兜底：名字里任意位置含 susfs / kernelsu / ksu 一律隐藏。
+#
+# 明确「不」进表的两类，防止误伤：
+#   1) nolibc / libc 同名符号：memcpy / memmove / memset / strcmp / strlen /
+#      sprintf / snprintf / sscanf / abort / __stack_chk_* / msleep / mount ...
+#   2) 原厂内核与本机驱动就存在的符号：path_mount / path_umount / close_fd /
+#      groups_sort / ext4_unregister_sysfs / find_symbol / modules ...
+#      这些一旦被隐藏，靠 kallsyms 解析符号的第三方 LKM 会直接加载失败。
 # ============================================================================
 KALLSYMS_C = "scripts/kallsyms.c"
 LINKVMLINUX_SH = "scripts/link-vmlinux.sh"
@@ -2241,10 +2268,33 @@ KALLSYMS_DECL_BLOCK = (
     "/* KernelSU / SUSFS 符号隐藏：仅当 --ksu-susfs-symbol-hide 传入时生效 */\n"
     "static int ksu_susfs_symbol_hide;\n"
     "\n"
-    "/* 前缀命中即隐藏 */\n"
+    "/* 一档：前缀命中即隐藏（按命名族覆盖） */\n"
     "static const char * const ksu_susfs_symbol_prefixes[] = {\n"
     "\t\"susfs_\", \"__susfs_\", \"ksu_\", \"__ksu_\", \"kernelsu\",\n"
-    "\t\"__kcfi_typeid_\", \"SUS_\", \"sus_\", \"sulog_\", \"volumedown_\",\n"
+    "\t\"__kcfi_typeid_\", \"SUS_\", \"sus_\", \"LH_\", \"sulog_\",\n"
+    "\t\"volumedown_\", \"vol_detector\", \"dynamic_manager\",\n"
+    "\t/* feature_ / extension_ 不能整族上：原厂有 feature_map /\n"
+    "\t * feature_reg_dma_sz / extension_group / extension_details_* */\n"
+    "\t\"feature_handlers\", \"feature_names\", \"feature_mutex\",\n"
+    "\t\"extension_forced_values\", \"extension_handlers\",\n"
+    "\t\"extension_names\", \"extension_mutex\",\n"
+    "\t\"force_feature\", \"force_extension\",\n"
+    "\t\"kernel_umount\", \"kernel_adb_root\", \"mount_hide_\",\n"
+    "\t\"shell_su_adb_only_\", \"su_compat_\", \"su_path\", \"sh_path\",\n"
+    "\t\"escape_to_root\", \"escape_with_root\", \"filenametr_\",\n"
+    "\t\"handle_sepolicy\", \"find_kernel_symbol\", \"get_avtab\",\n"
+    "\t\"get_pkg_from_\", \"sdcard_cleanup_\", \"nuke_ext4_sysfs\",\n"
+    "\t\"priority_uid_filter\", \"safe_mode_\", \"is_uid_\", \"mount_list\",\n"
+    "\t\"default_root_profile\", \"default_non_root_profile\",\n"
+    "\t/* do_get_ / do_set_ / do_lookup_ 不能整族上：原厂有\n"
+    "\t * do_get_write_access / do_set_cpus_allowed / do_lookup_dcookie */\n"
+    "\t\"do_new_\", \"do_uid_\", \"do_disable_\",\n"
+    "\t\"do_extension\", \"do_nuke_\", \"do_report_\", \"do_persistent_\",\n"
+    "\t\"do_manage_\", \"do_grant_\", \"do_check_\",\n"
+    "\t\"do_add_try_umount\", \"do_add_rule\", \"read_proxy\",\n"
+    "\t\"read_iter_proxy\", \"fops_proxy\", \"on_boot_completed\",\n"
+    "\t\"on_module_mounted\", \"on_post_fs_data\",\n"
+    "\t\"lookup_symbol_variant\",\n"
     "\tNULL\n"
     "};\n"
     "\n"
@@ -2269,6 +2319,21 @@ KALLSYMS_DECL_BLOCK = (
     "\t\"persistent_allow_list\", \"set_type_state\", \"setenforce\",\n"
     "\t\"setup_groups\", \"setup_ksu_cred\", \"setup_selinux\",\n"
     "\t\"throne_tracker_mutex\", \"track_throne\", \"volumedown_pressed_count\",\n"
+    "\t\"do_get_allow_list_common\", \"do_get_deny_list\",\n"
+    "\t\"do_get_full_version\", \"do_get_hook_type\", \"do_get_sulog_fd\",\n"
+    "\t\"do_get_wrapper_fd\", \"do_new_get_allow_list\",\n"
+    "\t\"do_new_get_allow_list_common\", \"do_new_get_deny_list\",\n"
+    "\t\"do_lookup_symbols\", \"do_uid_granted_root\", \"do_uid_should_umount\",\n"
+    "\t\"do_disable_escape_to_root\", \"do_extension\", \"do_report_event\",\n"
+    "\t/* 第二轮补：既无共享前缀、名字又太短太通用的 KSU/SUSFS 顶层定义 */\n"
+    "\t\"KERNEL_SU_RC\", \"cfi_suffix\", \"check_argv\", \"disable_seccomp\",\n"
+    "\t\"fake_cmdline_or_bootconfig\", \"fake_bootconfig_value\",\n"
+    "\t\"fb_actor\", \"fb_crown_by_signature\", \"forced_values\",\n"
+    "\t\"fsnotify_ops\", \"g_watch\", \"get_sid\", \"getenforce\",\n"
+    "\t\"get_user_arg_ptr\", \"is_adbd\", \"is_init\", \"is_init_rc\",\n"
+    "\t\"is_manager_apk\", \"is_zygote\", \"mount_list\", \"my_actor\",\n"
+    "\t\"my_uname\", \"root_groups\", \"setup_mount_ns\", \"version_spoof\",\n"
+    "\t\"stop_input_hook\", \"safe_mode_flag\",\n"
     "\tNULL\n"
     "};\n"
     "\n"
@@ -2282,8 +2347,12 @@ KALLSYMS_DECL_BLOCK = (
     "\tfor (p = ksu_susfs_symbol_names; *p; p++)\n"
     "\t\tif (!strcmp(name, *p))\n"
     "\t\t\treturn 1;\n"
-    "\t/* 兜底：名字里任意位置带 susfs / kernelsu 的一律隐藏 */\n"
-    "\tif (strstr(name, \"susfs\") || strstr(name, \"kernelsu\"))\n"
+    "\t/* 三档兜底：名字里任意位置带 susfs / kernelsu / ksu_ / ksud 的一律隐藏。\n"
+    "\t * 注意：这里只认 \"ksu_\" 带下划线，裸 \"ksu\" 会把 check(sum) 全连坐，\n"
+    "\t * 实测裸子串会误藏 skb_checksum / f2fs_inode_chksum / __ksymtab_*checksum*\n"
+    "\t * 共 60+ 个原厂符号。 */\n"
+    "\tif (strstr(name, \"susfs\") || strstr(name, \"kernelsu\") ||\n"
+    "\t    strstr(name, \"ksu_\") || strstr(name, \"ksud\"))\n"
     "\t\treturn 1;\n"
     "\treturn 0;\n"
     "}\n"
