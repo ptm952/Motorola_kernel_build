@@ -285,8 +285,12 @@ jobs:
         run: |
           # 必须 pipefail：make | tee 会把 tee 的 0 当成结果
           set -eo pipefail
-          export KBUILD_BUILD_USER="hiahia"
-          export KBUILD_BUILD_HOST="workbuddy"
+          export KBUILD_BUILD_USER="墨霆"
+          export KBUILD_BUILD_HOST="hiahia"
+          # 中文进 compile.h 靠的是字节透传，不出问题就靠这两行日志核对：
+          # 期望 USER 打印 e5a2a8 e99c86（墨霆 的 UTF-8），长度 6 字节
+          printf 'KBUILD_BUILD_USER bytes: '; printf '%s' "$KBUILD_BUILD_USER" | od -An -tx1 | tr -d '\n'; echo
+          printf 'KBUILD_BUILD_USER len  : '; printf '%s' "$KBUILD_BUILD_USER" | wc -c
           export PATH=$GITHUB_WORKSPACE/clang/bin:${PATH}
           cd kernel-source
           make -j$(nproc --all) ARCH=arm64 O=../out \
