@@ -2546,6 +2546,13 @@ FD_LOCALS = (
     "#endif\n"
 )
 
+# C 里的 "pos:\t%lli\nflags:\t0%o\nmnt_id:\t%i\n" 字面量。
+# 不用 '\\t' 写：这个文件在 Windows/MSYS 下编辑时，'\\' 开头的片段会被当成
+# UNC 路径被换成 '//'，一个反斜杠都不剩。chr(92) 拼出来最稳。
+_BS = chr(92)
+FD_POS_LIT = ('"pos:' + _BS + 't%lli' + _BS + 'nflags:' + _BS + 't0%o'
+              + _BS + 'nmnt_id:' + _BS + 't%i' + _BS + 'n"')
+
 NOTIFY_EXTERN = (
     "\n"
     "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
@@ -2626,29 +2633,97 @@ def _s4_patch_fd(s):
     # 独有的上下文锚定，否则命中 2 次直接失败。
     s = _s4_insert(s, "\tstruct file *file = NULL;\n\tstruct task_struct *task;\n",
                    FD_LOCALS, "stage4.fd.locals")
-
-    pat = (r'(?m)^([ \t]*)seq_printf\(m, "pos:\\t%lli\\nflags:\\t0%o\\nmnt_id:\\t%i\\n",\n'
-           r'[ \t]*\(long long\)file->f_pos, f_flags,\n'
-           r'[ \t]*real_mount\(file->f_path\.mnt\)->mnt_id\);')
-
-    def _b(m):
-        ind = m.group(1)
-        return (
-            "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
-            + ind + "susfs_mnt_id = real_mount(file->f_path.mnt)->mnt_id;\n"
-            + ind + "susfs_ino = file_inode(file)->i_ino;\n"
-            + ind + "susfs_sus_kstat_spoof_proc_fd_seq_show(&susfs_mnt_id, &susfs_ino,\n"
-            + ind + "\t\t\t       file_inode(file)->i_sb->s_dev);\n"
-            + ind + 'seq_printf(m, "pos:\\t%lli\\nflags:\\t0%o\\nmnt_id:\\t%i\\n",\n'
-            + ind + "\t   (long long)file->f_pos, f_flags, susfs_mnt_id);\n"
-            "#else\n"
-            + m.group(0) + "\n"
-            "#endif"
-        )
-
-    s = _s4_sub(s, pat, _b, "stage4.fd.seq_show")
+    # 关键：stage1 已经在这个函数里加过一条一模一样的 seq_printf（SUS_MOUNT 分支，
+    # 打印 susfs_get_non_sus_mnt_id_from_mnt）。真实运行时 stage4 读到的文件里
+    # 有两条，所以这里取「最后一条」——那是原厂流程，也正是要改的那条。
+    s = _s4_spoof_printf(
+        s,
+        FD_POS_LIT,
+        r"real_mount\(file->f_path\.mnt\)->mnt_id",
+        "susfs_mnt_id",
+        ["susfs_mnt_id = real_mount(file->f_path.mnt)->mnt_id;",
+         "susfs_ino = file_inode(file)->i_ino;",
+         "susfs_sus_kstat_spoof_proc_fd_seq_show(&susfs_mnt_id, &susfs_ino,",
+         "\t\t       file_inode(file)->i_sb->s_dev);"],
+        "stage4.fd.seq_show")
     print("  ok  stage4.fd")
     return s
+
+
+def _s4_printf_spans(s, lit):
+    """返回所有含字面量 lit 的 seq_printf 语句的 (start, end)，按出现顺序去重。
+
+    start 指向 seq_printf 的 's'，end 指向收尾 ';' 之后。
+    用括号配平定位整条语句，不匹配换行——inotify/fanotify 两条 printf 的换行
+    位置在 4.19 反向移植版和 5.10 原版之间不一样，按行匹配必翻车（实测
+    fanotify 那条锚点命中 0 次）。fs/proc/fd.c 更麻烦：stage1 会先插一条同款
+    printf，共两条，只能靠「取最后一条」区分。
+    """
+    spans = []
+    for m in re.finditer(re.escape(lit), s):
+        i = m.start()
+        ps = s.rfind("seq_printf", 0, i)
+        if ps < 0:
+            continue
+        lp = s.find("(", ps)
+        if lp < 0 or lp > i:
+            continue
+        depth = 0
+        end = None
+        for j in range(lp, len(s)):
+            if s[j] == "(":
+                depth += 1
+            elif s[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    k = s.find(";", j)
+                    if k >= 0:
+                        end = k + 1
+                    break
+        if end is None:
+            continue
+        if spans and spans[-1][0] == ps:
+            continue
+        spans.append((ps, end))
+    return spans
+
+
+def _s4_spoof_printf(s, lit, arg_pat, arg_repl, prelude, tag, index=-1):
+    """把某条 seq_printf 的实参换成 SUS_KSTAT 伪装值。
+
+    整条语句只改 arg_pat 命中那一处，原文整条兜在 #else 里；伪装值的取法放在
+    前面一个块里，避免和 #else 分支抢变量。
+    """
+    spans = _s4_printf_spans(s, lit)
+    if not spans:
+        raise SystemExit("[%s] 找不到含 %s 的 seq_printf" % (tag, lit))
+    a, b = spans[index]
+    stmt = s[a:b]
+    new, n = re.subn(arg_pat, arg_repl, stmt)
+    if n != 1:
+        raise SystemExit("[%s] 实参替换命中 %d 次（期望 1），全文共 %d 条 printf"
+                         % (tag, n, len(spans)))
+    ls = s.rfind("\n", 0, a) + 1
+    ind = s[ls:a]
+    if ind.strip():
+        raise SystemExit("[%s] 语句行首不是纯缩进: %r" % (tag, ind))
+    body = ""
+    for ln in prelude:
+        body += "\n" if ln == "" else ind + "\t" + ln + "\n"
+    rest = s[b:]
+    if rest.startswith("\n"):
+        rest = rest[1:]
+    block = (
+        "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+        + ind + "{\n"
+        + body
+        + ind + "\t" + new.replace("\n", "\n\t") + "\n"
+        + ind + "}\n"
+        "#else\n"
+        + ind + stmt + "\n"
+        "#endif\n"
+    )
+    return s[:ls] + block + rest
 
 
 def _s4_patch_notify_fdinfo(s):
@@ -2659,55 +2734,18 @@ def _s4_patch_notify_fdinfo(s):
                           "static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n",
                           NOTIFY_EXTERN, "stage4.fdinfo.extern")
 
-    pat_ino = (r'(?m)^([ \t]*)seq_printf\(m, "inotify wd:%x ino:%lx sdev:%x '
-               r'mask:%x ignored_mask:%x ",\n'
-               r'[ \t]*inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,\n'
-               r'[ \t]*mask, mark->ignored_mask\);')
-
-    def _b_ino(m):
-        ind = m.group(1)
-        return (
-            "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
-            + ind + "{\n"
-            + ind + "\tunsigned long susfs_ino = inode->i_ino;\n"
-            + ind + "\tdev_t susfs_dev = inode->i_sb->s_dev;\n"
-            "\n"
-            + ind + "\tsusfs_sus_kstat_spoof_inotify_fdinfo(&susfs_ino, &susfs_dev);\n"
-            + ind + '\tseq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:%x ",\n'
-            + ind + "\t\t\t   inode_mark->wd, susfs_ino, susfs_dev,\n"
-            + ind + "\t\t\t   mask, mark->ignored_mask);\n"
-            + ind + "}\n"
-            "#else\n"
-            + m.group(0) + "\n"
-            "#endif"
-        )
-
-    s = _s4_sub(s, pat_ino, _b_ino, "stage4.fdinfo.inotify")
-
-    pat_fan = (r'(?m)^([ \t]*)seq_printf\(m, "fanotify ino:%lx sdev:%x mflags:%x '
-               r'mask:%x ignored_mask:%x ",\n'
-               r'[ \t]*inode->i_ino, inode->i_sb->s_dev, mflags, mark->mask,\n'
-               r'[ \t]*mark->ignored_mask\);')
-
-    def _b_fan(m):
-        ind = m.group(1)
-        return (
-            "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
-            + ind + "{\n"
-            + ind + "\tunsigned long susfs_ino = inode->i_ino;\n"
-            + ind + "\tdev_t susfs_dev = inode->i_sb->s_dev;\n"
-            "\n"
-            + ind + "\tsusfs_sus_kstat_spoof_inotify_fdinfo(&susfs_ino, &susfs_dev);\n"
-            + ind + '\tseq_printf(m, "fanotify ino:%lx sdev:%x mflags:%x mask:%x ignored_mask:%x ",\n'
-            + ind + "\t\t\t   susfs_ino, susfs_dev, mflags, mark->mask,\n"
-            + ind + "\t\t   mark->ignored_mask);\n"
-            + ind + "}\n"
-            "#else\n"
-            + m.group(0) + "\n"
-            "#endif"
-        )
-
-    s = _s4_sub(s, pat_fan, _b_fan, "stage4.fdinfo.fanotify")
+    prelude = ["unsigned long susfs_ino = inode->i_ino;",
+               "dev_t susfs_dev = inode->i_sb->s_dev;",
+               "",
+               "susfs_sus_kstat_spoof_inotify_fdinfo(&susfs_ino, &susfs_dev);"]
+    s = _s4_spoof_printf(s, '"inotify wd:',
+                         r"inode->i_ino\s*,\s*inode->i_sb->s_dev",
+                         "susfs_ino, susfs_dev", prelude,
+                         "stage4.fdinfo.inotify")
+    s = _s4_spoof_printf(s, '"fanotify ino:',
+                         r"inode->i_ino\s*,\s*inode->i_sb->s_dev",
+                         "susfs_ino, susfs_dev", prelude,
+                         "stage4.fdinfo.fanotify")
     print("  ok  stage4.fdinfo")
     return s
 
