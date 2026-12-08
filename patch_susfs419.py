@@ -32,9 +32,18 @@ susfs_ksu_sid / susfs_priv_app_sid / susfs_is_current_ksu_domain /
 ksu_is_input_hook_enabled 在 4.19 可用（无版本守卫的源文件里）。
 status 页伪装（selinuxfs.c 的 fake_status）在 4.19 不做。
 
-暂不做（stage3）
-----------------
-符号隐藏构建系统部分（scripts/kallsyms.c + link-vmlinux.sh）
+stage3 放行
+-----------
+符号隐藏（构建系统层，与内核代码无关）：
+  scripts/kallsyms.c     加 --ksu-susfs-symbol-hide，symbol_valid() 里按
+                         「前缀 / 精确名 / 子串」三重规则剔除 KSU+SUSFS 符号
+  scripts/link-vmlinux.sh  kallsyms() 里按 CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+                         追加该命令行开关
+  效果：/proc/kallsyms、oops 回溯、kallsyms 压缩表里都查不到这些名字；
+        vmlinux 的 ELF 符号表与 System.map 不受影响（kallsyms 一致性检查照常通过）。
+
+暂不做
+------
 SUS_OVERLAYFS  fdinfo  get_anon_bdev
 注：tail 脚本正在考虑把 setprocattr 伪装从占位改成完整实现。
 
@@ -2207,6 +2216,213 @@ def run():
     return 0
 
 
+# ============================================================================
+# stage3：符号隐藏（构建系统层）
+#
+# 上游 5.10 的做法是改 scripts/kallsyms.c 的 is_ignored_symbol()，但 4.19 的
+# kallsyms.c 还没有这个函数，过滤点在 symbol_valid(struct sym_entry *s)。
+# 所以这里换锚点：
+#   1) 在 static int base_relative = 0; 之后插开关变量 + 规则表 + 匹配函数；
+#   2) 在 symbol_valid() 声明区之后、if (!all_symbols) 之前插一道 return 0；
+#   3) main() 的 argv 循环里认 --ksu-susfs-symbol-hide；
+#   4) usage() 的提示串补上这个开关；
+#   5) link-vmlinux.sh 的 kallsyms() 里按 CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS 追加。
+#
+# 过滤规则三档，命中任意一档即隐藏：
+#   前缀：susfs_ / ksu_ / __ksu_ / kernelsu / __kcfi_typeid_ / SUS_ / sus_ / sulog_ / volumedown_
+#   精确：KSU 内部那些没有前缀的静态函数与变量（cache_sid、do_grant_root ...）
+#   子串：名字里任意位置出现 susfs 或 kernelsu（兜底，防漏）
+# ============================================================================
+KALLSYMS_C = "scripts/kallsyms.c"
+LINKVMLINUX_SH = "scripts/link-vmlinux.sh"
+
+KALLSYMS_DECL_BLOCK = (
+    "\n"
+    "/* KernelSU / SUSFS 符号隐藏：仅当 --ksu-susfs-symbol-hide 传入时生效 */\n"
+    "static int ksu_susfs_symbol_hide;\n"
+    "\n"
+    "/* 前缀命中即隐藏 */\n"
+    "static const char * const ksu_susfs_symbol_prefixes[] = {\n"
+    "\t\"susfs_\", \"__susfs_\", \"ksu_\", \"__ksu_\", \"kernelsu\",\n"
+    "\t\"__kcfi_typeid_\", \"SUS_\", \"sus_\", \"sulog_\", \"volumedown_\",\n"
+    "\tNULL\n"
+    "};\n"
+    "\n"
+    "/* 精确名命中即隐藏（KSU 内部没有前缀的静态函数/变量） */\n"
+    "static const char * const ksu_susfs_symbol_names[] = {\n"
+    "\t\"add_rule\", \"add_rule_raw\", \"add_try_umount\", \"add_type\",\n"
+    "\t\"add_type_rule\", \"add_typeattribute\", \"add_xperm_rule\",\n"
+    "\t\"add_xperm_rule_raw\", \"allow_list\", \"allow_list_count\",\n"
+    "\t\"allow_shell\", \"allowed_for_su\", \"allowlist_mutex\", \"always_allow\",\n"
+    "\t\"anon_inode_mnt\", \"anon_ksu_fops\", \"anon_ksu_ioctl\", \"anon_ksu_release\",\n"
+    "\t\"apply_kernelsu_rules\", \"backup_sepolicy\", \"block_modules\",\n"
+    "\t\"cache_sid\", \"cached_adbd_sid\", \"cached_init_sid\",\n"
+    "\t\"cached_manager_apk_path\", \"cached_su_sid\", \"cached_zygote_sid\",\n"
+    "\t\"copy_config_to_buf\", \"do_check_safemode\", \"do_get_allow_list\",\n"
+    "\t\"do_get_app_profile\", \"do_get_feature\", \"do_get_info\", \"do_get_info_legacy\",\n"
+    "\t\"do_get_manager_appid\", \"do_grant_root\", \"do_lookup_symbols\",\n"
+    "\t\"do_manage_mark\", \"do_nuke_ext4_sysfs\", \"do_persistent_allow_list\",\n"
+    "\t\"do_report_event\", \"do_set_app_profile\", \"do_set_feature\",\n"
+    "\t\"do_set_init_pgrp\", \"do_set_sepolicy\", \"escape_to_root\",\n"
+    "\t\"is_ksu_domain\", \"is_volumedown_enough\", \"ksu_cred\",\n"
+    "\t\"manager_or_root\", \"only_manager\", \"only_root\",\n"
+    "\t\"persistent_allow_list\", \"set_type_state\", \"setenforce\",\n"
+    "\t\"setup_groups\", \"setup_ksu_cred\", \"setup_selinux\",\n"
+    "\t\"throne_tracker_mutex\", \"track_throne\", \"volumedown_pressed_count\",\n"
+    "\tNULL\n"
+    "};\n"
+    "\n"
+    "static int is_ksu_susfs_symbol(const char *name)\n"
+    "{\n"
+    "\tconst char * const *p;\n"
+    "\n"
+    "\tfor (p = ksu_susfs_symbol_prefixes; *p; p++)\n"
+    "\t\tif (!strncmp(name, *p, strlen(*p)))\n"
+    "\t\t\treturn 1;\n"
+    "\tfor (p = ksu_susfs_symbol_names; *p; p++)\n"
+    "\t\tif (!strcmp(name, *p))\n"
+    "\t\t\treturn 1;\n"
+    "\t/* 兜底：名字里任意位置带 susfs / kernelsu 的一律隐藏 */\n"
+    "\tif (strstr(name, \"susfs\") || strstr(name, \"kernelsu\"))\n"
+    "\t\treturn 1;\n"
+    "\treturn 0;\n"
+    "}\n"
+)
+
+KALLSYMS_VALID_BLOCK = (
+    "\tif (ksu_susfs_symbol_hide && is_ksu_susfs_symbol(sym_name))\n"
+    "\t\treturn 0;\n"
+    "\n"
+)
+
+KALLSYMS_ARG_ANCHOR = (
+    "\t\t\tif(strcmp(argv[i], \"--all-symbols\") == 0)\n"
+    "\t\t\t\tall_symbols = 1;\n"
+)
+KALLSYMS_ARG_BLOCK = (
+    "\t\t\telse if (strcmp(argv[i], \"--ksu-susfs-symbol-hide\") == 0)\n"
+    "\t\t\t\tksu_susfs_symbol_hide = 1;\n"
+)
+
+LINKVMLINUX_ANCHOR = '\tif [ -n "${CONFIG_KALLSYMS_ABSOLUTE_PERCPU}" ]; then\n'
+LINKVMLINUX_BLOCK = (
+    '\tif [ -n "${CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS}" ]; then\n'
+    '\t\tkallsymopt="${kallsymopt} --ksu-susfs-symbol-hide"\n'
+    '\tfi\n'
+    '\n'
+)
+
+
+def _stage3_patch_kallsyms(s):
+    """在内存里改 scripts/kallsyms.c，返回改后的文本。任一锚点不唯一立刻抛异常。"""
+    # (1) 开关变量 + 规则表 + 匹配函数
+    if "ksu_susfs_symbol_hide" not in s:
+        a = "static int base_relative = 0;\n"
+        if s.count(a) != 1:
+            raise SystemExit("[stage3.kallsyms.decl] 锚点 `%s` 命中 %d 次（期望 1）"
+                             % (a.strip(), s.count(a)))
+        s = s.replace(a, a + KALLSYMS_DECL_BLOCK, 1)
+        print("  ok  stage3.kallsyms.decl")
+    else:
+        print("  ok  stage3.kallsyms.decl (already present)")
+
+    # (2) usage() 提示串
+    if "[--ksu-susfs-symbol-hide]" not in s:
+        a = "[--base-relative] < in.map > out.S"
+        if s.count(a) != 1:
+            raise SystemExit("[stage3.kallsyms.usage] 锚点 `%s` 命中 %d 次（期望 1）"
+                             % (a, s.count(a)))
+        s = s.replace(a, "[--base-relative] [--ksu-susfs-symbol-hide] < in.map > out.S", 1)
+        print("  ok  stage3.kallsyms.usage")
+    else:
+        print("  ok  stage3.kallsyms.usage (already present)")
+
+    # (3) argv 循环认开关
+    if "--ksu-susfs-symbol-hide\") == 0" not in s:
+        if s.count(KALLSYMS_ARG_ANCHOR) == 1:
+            s = s.replace(KALLSYMS_ARG_ANCHOR, KALLSYMS_ARG_ANCHOR + KALLSYMS_ARG_BLOCK, 1)
+            print("  ok  stage3.kallsyms.argv")
+        else:
+            m = re.search(r"\n([ \t]+)if\s*\(\s*strcmp\(argv\[i\],\s*\"--all-symbols\"\)\s*==\s*0\)"
+                          r"\s*\n[ \t]+all_symbols\s*=\s*1;\n", s)
+            if not m:
+                raise SystemExit("[stage3.kallsyms.argv] --all-symbols 分支没找到，"
+                                 "scripts/kallsyms.c 结构已变")
+            ind = m.group(1)
+            ins = ("%selse if (strcmp(argv[i], \"--ksu-susfs-symbol-hide\") == 0)\n"
+                   "%s\tksu_susfs_symbol_hide = 1;\n" % (ind, ind))
+            s = s[:m.end(0)] + ins + s[m.end(0):]
+            print("  ok  stage3.kallsyms.argv (regex fallback)")
+    else:
+        print("  ok  stage3.kallsyms.argv (already present)")
+
+    # (4) symbol_valid() 里插过滤
+    if "is_ksu_susfs_symbol(sym_name)" not in s:
+        a = ("\t/* if --all-symbols is not specified, then symbols outside the text\n"
+             "\t * and inittext sections are discarded */\n")
+        if s.count(a) == 1:
+            s = s.replace(a, KALLSYMS_VALID_BLOCK + a, 1)
+            print("  ok  stage3.kallsyms.symbol_valid")
+        elif s.count("\n\tif (!all_symbols) {\n") == 1:
+            s = s.replace("\n\tif (!all_symbols) {\n",
+                          "\n" + KALLSYMS_VALID_BLOCK + "\tif (!all_symbols) {\n", 1)
+            print("  ok  stage3.kallsyms.symbol_valid (fallback anchor)")
+        else:
+            raise SystemExit("[stage3.kallsyms.symbol_valid] symbol_valid() 里的 "
+                             "if (!all_symbols) 分支没找到")
+    else:
+        print("  ok  stage3.kallsyms.symbol_valid (already present)")
+    return s
+
+
+def _stage3_patch_link_vmlinux(s):
+    """在内存里改 scripts/link-vmlinux.sh。"""
+    if "--ksu-susfs-symbol-hide" in s:
+        print("  ok  stage3.link-vmlinux (already present)")
+        return s
+    if s.count(LINKVMLINUX_ANCHOR) == 1:
+        s = s.replace(LINKVMLINUX_ANCHOR, LINKVMLINUX_BLOCK + LINKVMLINUX_ANCHOR, 1)
+        print("  ok  stage3.link-vmlinux")
+        return s
+    alt = '\tif [ -n "${CONFIG_KALLSYMS_BASE_RELATIVE}" ]; then\n'
+    if s.count(alt) == 1:
+        s = s.replace(alt, LINKVMLINUX_BLOCK + alt, 1)
+        print("  ok  stage3.link-vmlinux (fallback anchor)")
+        return s
+    raise SystemExit("[stage3.link-vmlinux] kallsyms() 里 CONFIG_KALLSYMS_ABS* / "
+                     "CONFIG_KALLSYMS_BASE_RELATIVE 两个锚点都没命中")
+
+
+def stage3_symbol_hide():
+    if _is_skipped("stage3"):
+        print("=== stage3: 被 SUSFS_SKIP 跳过 ===")
+        return 0
+    print("=== stage3: 符号隐藏（scripts/kallsyms.c + scripts/link-vmlinux.sh）===")
+    rc = 0
+    for path, fn in ((KALLSYMS_C, _stage3_patch_kallsyms),
+                     (LINKVMLINUX_SH, _stage3_patch_link_vmlinux)):
+        if not os.path.exists(path):
+            print("  !! %s 不存在（当前目录不是内核源码根目录？）" % path)
+            rc = 1
+            continue
+        src = io.open(path, encoding="utf-8", errors="surrogateescape").read()
+        try:
+            out = fn(src)
+        except SystemExit as e:
+            print("  %s" % e)
+            rc = 1
+            continue
+        if out == src:
+            continue
+        if DRY:
+            print("  [check] %s 锚点全部命中，未写盘" % path)
+        else:
+            io.open(path, "w", encoding="utf-8", errors="surrogateescape",
+                    newline="").write(out)
+            print("  written %s" % path)
+    return rc
+
+
 if __name__ == "__main__":
     if not DRY:
         compat_susfs_def_h()
@@ -2219,4 +2435,6 @@ if __name__ == "__main__":
                 check_comment_safety("ns.tail", _sus_ns_tail)
                 io.open(ep, "w", encoding="utf-8").write(tail + _sus_ns_tail)
                 print("  appended namespace.c helpers")
-    sys.exit(run())
+    rc = run()
+    rc |= stage3_symbol_hide()
+    sys.exit(1 if rc else 0)
