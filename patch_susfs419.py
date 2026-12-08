@@ -63,7 +63,8 @@ ovl_dir_open 用 ovl_dir_open_realfile，ovl_statfs 用 ofs->namelen），
                __OVL_PATH_UPPER 会让 ovl_iterate 只列上层，目录枚举直接坏掉。
                这棵树的 Kconfig 里没有 CONFIG_KSU_SUSFS_SUS_OVERLAYFS，
                所以用已有的 CONFIG_KSU_SUSFS_SUS_MOUNT 当开关。
-  statfs      SUS_MOUNT 下把 overlay 的 ro+relatime 一律翻成 noatime。
+  （fs/statfs.c 的 ro+relatime 翻转已删除：实测 ro 分区在 mountinfo 里本来就写
+   relatime，翻成 noatime 只会让 statvfs 的 f_flags 和 mountinfo 对不上，零收益。）
   get_anon_bdev  4.19 本来就是 EXPORT_SYMBOL，这里只做存在性校验，缺了才补。
 
 用法
@@ -2514,19 +2515,19 @@ def stage3_symbol_hide():
 # ============================================================================
 # stage4：fdinfo 视角伪装 + SUS_OVERLAYFS（批 2）
 #
-# 四处改动，全部按「锚点命中数必须等于期望值」硬断言，找不到就整体失败：
+# 三处改动，全部按「锚点命中数必须等于期望值」硬断言，找不到就整体失败：
 #   1) fs/proc/fd.c          /proc/<pid>/fdinfo/<fd> 的 mnt_id 与 ino 走 SUS_KSTAT
 #   2) fs/notify/fdinfo.c    inotify / fanotify 的 ino、sdev 走 SUS_KSTAT
 #   3) fs/overlayfs/{inode,super}.c  getattr / statfs 优先走 lower 层
-#   4) fs/statfs.c           overlay 的 ro+relatime 翻成 noatime
 # 另加 fs/super.c 的 get_anon_bdev 导出校验（4.19 本来就有，缺了才补）。
 # readdir.c 不动，理由见文件头。
+# fs/statfs.c 的 ro+relatime 翻转已删除（实测负收益），这个文件现在只有 stage1
+# 的 vfs_statfs 钩子，stage4 不再碰它。
 # ============================================================================
 FD_C = "fs/proc/fd.c"
 NOTIFY_FDINFO_C = "fs/notify/fdinfo.c"
 OVL_INODE_C = "fs/overlayfs/inode.c"
 OVL_SUPER_C = "fs/overlayfs/super.c"
-S4_STATFS_C = "fs/statfs.c"
 S4_SUPER_C = "fs/super.c"
 
 FD_EXTERN = (
@@ -2562,19 +2563,6 @@ NOTIFY_EXTERN = (
     "#endif\n"
 )
 
-STATFS_OVERLAY_BLOCK = (
-    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-    "\t/* susfs-stage4-statfs */\n"
-    "\t/* stage4：overlay 的 ro 分区若报出 relatime，统一翻成 noatime，\n"
-    "\t * 与 mountinfo 里其它 ro 分区的口径对齐。只在成功路径上改，\n"
-    "\t * error != 0 时 st 是未初始化值，不能碰。 */\n"
-    "\tif (!error && unlikely((st->f_flags & ST_RDONLY) &&\n"
-    "\t\t\t\t(st->f_flags & ST_RELATIME))) {\n"
-    "\t\tst->f_flags &= ~ST_RELATIME;\n"
-    "\t\tst->f_flags |= ST_NOATIME;\n"
-    "\t}\n"
-    "#endif\n"
-)
 
 
 def _s4_sub(s, pat, build, tag):
@@ -2823,26 +2811,6 @@ def _s4_patch_ovl_super(s):
     return s
 
 
-def _s4_patch_statfs(s):
-    if "susfs-stage4-statfs" in s:
-        print("  ok  stage4.statfs (already present)")
-        return s
-    for sig, tag in (
-            ("int user_statfs(const char __user *pathname, struct kstatfs *st)",
-             "stage4.statfs.user"),
-            ("int fd_statfs(int fd, struct kstatfs *st)", "stage4.statfs.fd")):
-        span = _s4_func_span(s, sig)
-        if not span:
-            raise SystemExit("[%s] 函数没找到" % tag)
-        a, b = span
-        k = s.rfind("\treturn error;", a, b)
-        if k < 0:
-            raise SystemExit("[%s] 函数体内找不到 return error;" % tag)
-        s = s[:k] + STATFS_OVERLAY_BLOCK + s[k:]
-        print("  ok  %s" % tag)
-    return s
-
-
 def _s4_patch_super_anon_bdev(s):
     if "EXPORT_SYMBOL(get_anon_bdev)" in s:
         print("  ok  stage4.anon_bdev (4.19 已导出，无需补)")
@@ -2868,7 +2836,6 @@ def stage4_fdinfo_overlay():
         (NOTIFY_FDINFO_C, _s4_patch_notify_fdinfo, True),
         (OVL_INODE_C, _s4_patch_ovl_inode, ovl_dir),
         (OVL_SUPER_C, _s4_patch_ovl_super, ovl_dir),
-        (S4_STATFS_C, _s4_patch_statfs, True),
         (S4_SUPER_C, _s4_patch_super_anon_bdev, True),
     )
     for path, fn, req in jobs:
