@@ -5,9 +5,11 @@ name: Build Kernel (SukiSU-Nova + SUSFS v2 手工移植) for nio 4.19
 #   不再用上游 5.10 补丁 patch -p1，改由仓库根目录的 patch_susfs419.py
 #   对 4.19 源文件做锚点精确插入（每处先校验锚点唯一，找不到直接失败）。
 #
-# 上传两个文件：
+# 上传四个文件（都放仓库根目录，workflow 放 .github/workflows/）：
 #   1) patch_susfs419.py                -> 仓库根目录
-#   2) build-susfs419.yml               -> .github/workflows/
+#   2) selinux_hide_419.c               -> 仓库根目录（4.19 后端模板）
+#   3) patch_selinux_hide_419.py        -> 仓库根目录（应用上面的模板）
+#   4) build-susfs419.yml               -> .github/workflows/
 #
 # Actions 里手动 Run workflow 即可，不需要改 config.env。
 
@@ -72,6 +74,16 @@ jobs:
           fi
           wc -l patch_susfs419.py
           head -3 patch_susfs419.py
+          # selinux_hide 4.19 后端（模板 + 应用脚本），同样走 raw 下载。
+          for f in selinux_hide_419.c patch_selinux_hide_419.py; do
+            if ! curl -fsSL -o "$f" \
+                "https://raw.githubusercontent.com/${REPO}/${SHA}/$f"; then
+              echo "raw@sha 失败（$f），改用默认分支"
+              curl -fsSL -o "$f" \
+                "https://raw.githubusercontent.com/${REPO}/HEAD/$f"
+            fi
+          done
+          wc -l selinux_hide_419.c patch_selinux_hide_419.py
 
       - name: Pull toolchain
         run: |
@@ -176,6 +188,21 @@ jobs:
             done
             exit $s4fail
           fi
+
+      - name: Apply selinux_hide 4.19 backend
+        run: |
+          set -eo pipefail
+          # 必须在 SUSFS 补丁之后：包装层会调用 susfs_security_compute_av_user()
+          python3 "$GITHUB_WORKSPACE/patch_selinux_hide_419.py" \
+            "$GITHUB_WORKSPACE/kernel-source" \
+            "$GITHUB_WORKSPACE/kernel-source/KernelSU/kernel"
+          echo "=== selinux_hide 插入点核对 ==="
+          grep -c 'handle_sel_write_access\|handle_sel_write_context' \
+            kernel-source/security/selinux/selinuxfs.c
+          grep -n 'selinux_hide_419' kernel-source/KernelSU/kernel/ksu_main.c
+          grep -c 'ksu_selinux_hide_status_page' \
+            kernel-source/security/selinux/selinuxfs.c
+          ls -l kernel-source/KernelSU/kernel/feature/selinux_hide_419.c
 
       - name: Enable config
         run: |
