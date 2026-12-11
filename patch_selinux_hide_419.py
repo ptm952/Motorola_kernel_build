@@ -44,10 +44,11 @@ def main() -> None:
     ksudir = Path(sys.argv[2]).resolve()
 
     selinuxfs = kdir / "security" / "selinux" / "selinuxfs.c"
+    selhooks = kdir / "security" / "selinux" / "hooks.c"
     ksu_main = ksudir / "ksu_main.c"
     feat_dir = ksudir / "feature"
 
-    for p in (selinuxfs, ksu_main):
+    for p in (selinuxfs, selhooks, ksu_main):
         if not p.is_file():
             raise SystemExit(f"找不到文件: {p}")
 
@@ -153,8 +154,12 @@ def main() -> None:
         '\tif (ksu_selinux_hide_running &&\n'
         '\t    (strstr(scon, "ksu") || strstr(scon, "lsposed") ||\n'
         '\t     strstr(tcon, "ksu") || strstr(tcon, "lsposed"))) {\n'
-        '\t\tlength = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x",\n'
-        '\t\t\t\t    0, 0xffffffff, 0, 0xffffffff, 1, 0);\n'
+        '\t\t/* 必须返回 -EINVAL，不能返回"六字段 allowed=0"：\n'
+        '\t\t * 检测器把"有六字段响应"当作 type 存在于策略中的证据\n'
+        '\t\t * （VALID_ACCESS），把 -EINVAL 当作未知 context 的正常表现\n'
+        '\t\t * （与 stock 上不存在的 magisk type 完全一致）。\n'
+        '\t\t * 典型触发：u:r:ksu:s0 -> u:r:ksu:s0 class=0 自查询。 */\n'
+        '\t\tlength = -EINVAL;\n'
         '\t\tgoto out;\n'
         '\t}\n'
         '\n'
@@ -277,6 +282,44 @@ def main() -> None:
         "\tstruct page    *status = selinux_kernel_status_page(fsi->state);\n"
         "#endif\n",
         "selinuxfs.read_status",
+    )
+
+    # ---------- 5. hooks.c: selinux_setprocattr 的 current 写入伪装 ----------
+    rep(
+        selhooks,
+        'static int selinux_setprocattr(const char *name, void *value, size_t size)\n'
+        '{\n',
+        '#ifdef CONFIG_KSU_SUSFS\n'
+        '/* 由 ksu_main.c 中的 feature/selinux_hide_419.c 提供 */\n'
+        'extern bool ksu_selinux_hide_running;\n'
+        '#endif /* CONFIG_KSU_SUSFS */\n'
+        '\n'
+        'static int selinux_setprocattr(const char *name, void *value, size_t size)\n'
+        '{\n',
+        "hooks.setprocattr.extern",
+    )
+
+    rep(
+        selhooks,
+        '\t/* Obtain a SID for the context, if one was specified. */\n'
+        '\tif (size && str[0] && str[0] != \'\\n\') {\n'
+        '\t\tif (str[size-1] == \'\\n\') {\n',
+        '\t/* Obtain a SID for the context, if one was specified. */\n'
+        '\tif (size && str[0] && str[0] != \'\\n\') {\n'
+        '\t\t/* 敏感 type 过滤：把 KSU / LSPosed 注入 type 的 current 写入伪装成\n'
+        '\t\t * 未知 type。Duck Detector 会往 /proc/self/attr/current 写\n'
+        '\t\t * u:r:ksu:s0 与 u:r:magisk:s0 做对比：真实存在的 type 能解析成功，\n'
+        '\t\t * 后续 setcurrent 校验被拒 → EACCES(13)；不存在的 type 在解析阶段\n'
+        '\t\t * 就失败 → EINVAL(22)。据此即可判定 ksu type 仍在策略里。\n'
+        '\t\t * 这里让 ksu/lsposed 相关 context 也走"解析失败"路径，返回 EINVAL。\n'
+        '\t\t * value 由 proc_pid_attr_write() 的 memdup_user_nul() 提供，保证\n'
+        '\t\t * NUL 结尾，strstr 安全。 */\n'
+        '\t\tif (ksu_selinux_hide_running && current_uid().val >= 10000 &&\n'
+        '\t\t    (strstr(str, "ksu") || strstr(str, "lsposed")))\n'
+        '\t\t\treturn -EINVAL;\n'
+        '\n'
+        '\t\tif (str[size-1] == \'\\n\') {\n',
+        "hooks.setprocattr.filter",
     )
 
     print("\n全部完成。请务必确认下面两处：")
