@@ -22,6 +22,7 @@
 #include <linux/version.h>
 #include <linux/sched.h>
 #include <linux/uidgid.h>
+#include <linux/string.h>
 
 #include <security.h>
 
@@ -37,6 +38,52 @@ struct page *ksu_selinux_hide_fake_status __read_mostly = NULL;
 
 /* 4.19 的 selinux_state 是全局变量，定义在 security/selinux/hooks.c */
 extern struct selinux_state selinux_state;
+
+/*
+ * 把 KSU / LSPosed 相关的 SELinux type 名就地替换成同长度的不存在名字。
+ *
+ * 为什么不直接 return -EINVAL：
+ *   Duck Detector 用 A/B 时序对比识别"捷径"——A=查 ksu type 的耗时，
+ *   B=查一个真不存在的 type 的耗时。命中 strstr 后提前 return，会跳过
+ *   security_context_str_to_sid() 的完整解析流程；而真未知 type 要走
+ *   完整解析才失败，于是 A 比 B 快 100~400ns。这个差值就是证据
+ *   （报告原文：ksu_types timing with invalid types: A<B: ksu 13058/13500）。
+ *
+ *   改成同长度改写之后，内核照常走完整解析，只是 type 查表失败，
+ *   返回的 errno 仍是 -EINVAL，但耗时与"真未知 type"不可区分。
+ *
+ * 选择 zzz / zzzzzzz 而不是别的：保持字符串分段结构（u:r:X:s0）与
+ * 长度完全不变，让解析器走过完全相同的分支后才在"查 type"这一步失败。
+ *
+ * 返回非 0 表示命中并已改写。
+ */
+static const char *const ksu_selinux_hide_bad[]  = { "lsposed", "ksu" };
+static const char *const ksu_selinux_hide_good[] = { "zzzzzzz", "zzz" };
+
+int ksu_selinux_hide_scrub_context(char *s)
+{
+	int i, hit = 0;
+	char *p;
+
+	if (!s || !ksu_selinux_hide_running)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(ksu_selinux_hide_bad); i++) {
+		while ((p = strstr(s, ksu_selinux_hide_bad[i])) != NULL) {
+			memcpy(p, ksu_selinux_hide_good[i],
+			       strlen(ksu_selinux_hide_good[i]));
+			hit = 1;
+		}
+	}
+
+	/* 二次确认：改写后若仍含敏感串（理论上不会），按未命中处理，
+	 * 让调用方走原路径，宁可漏隐藏也不要漏改。 */
+	if (hit && (strstr(s, "ksu") || strstr(s, "lsposed")))
+		return 0;
+
+	return hit;
+}
+
 
 static void ksu_selinux_hide_build_fake_status(void)
 {
