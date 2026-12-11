@@ -6,8 +6,9 @@
  *   1. 定义 ksu_selinux_hide_enabled / ksu_selinux_hide_running 两个门控变量
  *      （SUSFS 在 security/selinux/selinuxfs.c 里的包装层靠它们判断是否接管）
  *   2. 注册 KSU_FEATURE_SELINUX_HIDE 的 feature handler，让管理器里的开关可用
- *   3. 维护一份假的 status 页（把 policyload 改成 0、sequence 改成 1），
- *      供 sel_read_status() 在对 app 进程返回时使用
+ *   3. 维护一份假的 status 页（把 policyload 伪造成 1、sequence 伪造成 2，
+ *      即 stock 设备"装载过一次策略"的自然值），供 sel_read_status()
+ *      在对 app 进程返回时使用
  *
  * 不复制 policydb、不动 sidtab —— 那是上游做双策略校验用的，4.19 上既没有
  * struct selinux_policy，也不需要它：SUSFS 的 susfs_security_compute_av_user()
@@ -59,11 +60,23 @@ static void ksu_selinux_hide_build_fake_status(void)
 		} else {
 			fake = page_address(page);
 			memcpy(fake, real, sizeof(*fake));
-			/* AOSP 正常设备 policyload 会随 load_policy 递增；
-			 * KSU 是运行时注入策略，计数停在 0，这里把上报值钉成 0，
-			 * 与 enforcing=1 组成"还没加载过策略"的正常假象。 */
-			fake->policyload = 0;
-			fake->sequence = 1;
+			/* 伪造值必须内部自洽，否则比不伪造更可疑：
+			 *
+			 * policyload：stock 设备 init 在 selinux 初始化阶段会走一次
+			 *   security_load_policy()，该路径调到 selinux_status_update_policyload()
+			 *   把 policyload 写成 seqno（=1）。KSU/Magisk 是运行时直接改
+			 *   policydb，不经过 load_policy，真值永远停在 0 —— 这就是指纹。
+			 *   所以这里要伪造成 1，而不是 0。
+			 *
+			 * sequence：内核里 update_policyload() 与 update_enforce() 都是
+			 *   sequence++ → 写字段 → smp_wmb() → sequence++，即每次操作 +2。
+			 *   因此稳定态必为偶数；写奇数等于向检测器宣称"策略切换正在进行中"
+			 *   （Duck Detector 原文：Status sequence in transition）。
+			 *   真值 0 → 伪造成 2（= load 一次之后的自然值），与 policyload=1、
+			 *   avc avd.seqno=1 三者自洽。
+			 */
+			fake->policyload = 1;
+			fake->sequence = 2;
 			ksu_selinux_hide_fake_status = page;
 			pr_info("selinux_hide: fake status ready seq=%u policyload=%u enforcing=%u deny_unknown=%u\n",
 				fake->sequence, fake->policyload, fake->enforcing,
