@@ -57,29 +57,43 @@ extern struct selinux_state selinux_state;
  *
  * 返回非 0 表示命中并已改写。
  */
-static const char *const ksu_selinux_hide_bad[]  = { "lsposed", "ksu" };
-static const char *const ksu_selinux_hide_good[] = { "zzzzzzz", "zzz" };
-
 int ksu_selinux_hide_scrub_context(char *s)
 {
-	int i, hit = 0;
-	char *p;
+	size_t n, i;
+	int hit = 0;
 
 	if (!s || !ksu_selinux_hide_running)
 		return 0;
 
-	for (i = 0; i < ARRAY_SIZE(ksu_selinux_hide_bad); i++) {
-		while ((p = strstr(s, ksu_selinux_hide_bad[i])) != NULL) {
-			memcpy(p, ksu_selinux_hide_good[i],
-			       strlen(ksu_selinux_hide_good[i]));
+	/* 单次 strlen + 单次线性扫描完成两个 needle 的替换。
+	 *
+	 * 早先的写法用 strstr 循环 + 二次确认，命中时总共要扫 4 遍字符串，
+	 * 实测让 ksu 路径比"真未知 type"慢 416ns（报告：ksu per pair
+	 * median 416 ns），把 A/B 计时从"A 快"翻成"A 慢"，同样过不了
+	 * 3×(反向+平局) 的判据。这里压到一遍扫描，命中时只多写 3~7 字节。 */
+	n = strlen(s);
+	for (i = 0; i < n; i++) {
+		if (s[i] == 'k' && n - i >= 3 &&
+		    s[i + 1] == 's' && s[i + 2] == 'u') {
+			s[i] = 'z';
+			s[i + 1] = 'z';
+			s[i + 2] = 'z';
+			i += 2;
+			hit = 1;
+		} else if (s[i] == 'l' && n - i >= 7 &&
+			   s[i + 1] == 's' && s[i + 2] == 'p' && s[i + 3] == 'o' &&
+			   s[i + 4] == 's' && s[i + 5] == 'e' && s[i + 6] == 'd') {
+			s[i] = 'z';
+			s[i + 1] = 'z';
+			s[i + 2] = 'z';
+			s[i + 3] = 'z';
+			s[i + 4] = 'z';
+			s[i + 5] = 'z';
+			s[i + 6] = 'z';
+			i += 6;
 			hit = 1;
 		}
 	}
-
-	/* 二次确认：改写后若仍含敏感串（理论上不会），按未命中处理，
-	 * 让调用方走原路径，宁可漏隐藏也不要漏改。 */
-	if (hit && (strstr(s, "ksu") || strstr(s, "lsposed")))
-		return 0;
 
 	return hit;
 }
