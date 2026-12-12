@@ -6,9 +6,7 @@
  *   1. 定义 ksu_selinux_hide_enabled / ksu_selinux_hide_running 两个门控变量
  *      （SUSFS 在 security/selinux/selinuxfs.c 里的包装层靠它们判断是否接管）
  *   2. 注册 KSU_FEATURE_SELINUX_HIDE 的 feature handler，让管理器里的开关可用
- *   3. 维护一份假的 status 页（把 policyload 伪造成 1、sequence 伪造成 2，
- *      即 stock 设备"装载过一次策略"的自然值），供 sel_read_status()
- *      在对 app 进程返回时使用
+ *   3. status 页不伪造，直接透传真值（见 ksu_selinux_hide_status_page 说明）
  *
  * 不复制 policydb、不动 sidtab —— 那是上游做双策略校验用的，4.19 上既没有
  * struct selinux_policy，也不需要它：SUSFS 的 susfs_security_compute_av_user()
@@ -33,11 +31,6 @@ static DEFINE_MUTEX(selinux_hide_mutex);
 
 bool ksu_selinux_hide_enabled __read_mostly = false;
 bool ksu_selinux_hide_running __read_mostly = false;
-
-struct page *ksu_selinux_hide_fake_status __read_mostly = NULL;
-
-/* 4.19 的 selinux_state 是全局变量，定义在 security/selinux/hooks.c */
-extern struct selinux_state selinux_state;
 
 /*
  * 把 KSU / LSPosed 相关的 SELinux type 名就地替换成同长度的不存在名字。
@@ -99,64 +92,29 @@ int ksu_selinux_hide_scrub_context(char *s)
 }
 
 
-static void ksu_selinux_hide_build_fake_status(void)
-{
-	struct selinux_kernel_status *real, *fake;
-	struct page *page;
-
-	if (ksu_selinux_hide_fake_status)
-		return;
-
-	if (!selinux_state.ss || !selinux_state.ss->status_page) {
-		pr_warn("selinux_hide: status_page not created yet\n");
-		return;
-	}
-
-	mutex_lock(&selinux_state.ss->status_lock);
-	if (!ksu_selinux_hide_fake_status && selinux_state.ss->status_page) {
-		real = page_address(selinux_state.ss->status_page);
-		page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-		if (!page) {
-			pr_err("selinux_hide: failed to allocate fake status page\n");
-		} else {
-			fake = page_address(page);
-			memcpy(fake, real, sizeof(*fake));
-			/* 伪造值必须内部自洽，否则比不伪造更可疑：
-			 *
-			 * policyload：stock 设备 init 在 selinux 初始化阶段会走一次
-			 *   security_load_policy()，该路径调到 selinux_status_update_policyload()
-			 *   把 policyload 写成 seqno（=1）。KSU/Magisk 是运行时直接改
-			 *   policydb，不经过 load_policy，真值永远停在 0 —— 这就是指纹。
-			 *   所以这里要伪造成 1，而不是 0。
-			 *
-			 * sequence：内核里 update_policyload() 与 update_enforce() 都是
-			 *   sequence++ → 写字段 → smp_wmb() → sequence++，即每次操作 +2。
-			 *   因此稳定态必为偶数；写奇数等于向检测器宣称"策略切换正在进行中"
-			 *   （Duck Detector 原文：Status sequence in transition）。
-			 *   真值 0 → 伪造成 2（= load 一次之后的自然值），与 policyload=1、
-			 *   avc avd.seqno=1 三者自洽。
-			 */
-			fake->policyload = 1;
-			fake->sequence = 2;
-			ksu_selinux_hide_fake_status = page;
-			pr_info("selinux_hide: fake status ready seq=%u policyload=%u enforcing=%u deny_unknown=%u\n",
-				fake->sequence, fake->policyload, fake->enforcing,
-				fake->deny_unknown);
-		}
-	}
-	mutex_unlock(&selinux_state.ss->status_lock);
-}
-
 /*
- * 供 security/selinux/selinuxfs.c 的 sel_read_status() 调用：
- * 只对 app 进程（uid >= 10000）返回假页，system_server(1000)/root 仍看真页。
+ * 供 security/selinux/selinuxfs.c 的 sel_open_handle_status() 调用。
+ *
+ * 恒返回 NULL，即让读取方回退到内核真页。
+ *
+ * 为什么不做 status 伪造（v8 决策，有实测依据）：
+ *   v4~v7 曾经把假页伪造成 stock 设备"装载过一次策略"的样子
+ *   （先 1/0，后 2/1），理由是以为 policyload 非零才是自然态。
+ *   但 XT2125-4 的真值就是 0/0 —— 这个 4.19 内核上 KSU 注入规则不经过
+ *   security_load_policy()，status 计数根本不递增。stock 的自然态就是全零。
+ *
+ *   于是三次扫描，三种假值，全部被 DirtySepolicy 2.2 判 WARNING：
+ *     v4   sequence=1 policyload=0  -> "Status sequence in transition=1"
+ *     v5~7 sequence=2 policyload=1  -> "Non-initial status counters"
+ *   检测器把全零称作 initial，把任何非零都当"策略在运行期被 reload 过"的
+ *   脏策略特征。我们等于在一台本来就正常的机器上主动制造异常。
+ *
+ *   撤掉之后 app 与 root 读到完全相同的真值 0/0，顺带消除了
+ *   "app 视角 / root 视角不一致"这个旧隐患，也不再需要分配假页。
  */
 struct page *ksu_selinux_hide_status_page(void)
 {
-	if (!ksu_selinux_hide_running || current_uid().val < 10000)
-		return NULL;
-	ksu_selinux_hide_build_fake_status();
-	return ksu_selinux_hide_fake_status;
+	return NULL;
 }
 
 static int selinux_hide_feature_get(u64 *value)
@@ -173,7 +131,6 @@ static int selinux_hide_feature_set(u64 value)
 	mutex_lock(&selinux_hide_mutex);
 	ksu_selinux_hide_enabled = enable;
 	if (enable) {
-		ksu_selinux_hide_build_fake_status();
 		ksu_selinux_hide_running = true;
 	} else {
 		ksu_selinux_hide_running = false;
@@ -206,10 +163,4 @@ void __exit ksu_selinux_hide_exit(void)
 	mutex_unlock(&selinux_hide_mutex);
 
 	ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
-
-	mutex_lock(&selinux_state.ss->status_lock);
-	if (ksu_selinux_hide_fake_status)
-		__free_page(ksu_selinux_hide_fake_status);
-	ksu_selinux_hide_fake_status = NULL;
-	mutex_unlock(&selinux_state.ss->status_lock);
 }
